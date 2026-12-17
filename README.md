@@ -157,7 +157,28 @@ React composition patterns that scale. Helps avoid boolean prop proliferation th
 - Composing internals for flexibility
 - Avoiding prop drilling
 
-### deploy-to-vercel
+### swe-qe-story-loop
+
+Implement a user story with a software-engineer agent, verify it with a fresh quality-engineer agent, and loop defects back to the engineer until QE passes. Built on `@cursor/sdk` local agents and run from a CLI inside your repository.
+
+**Use when:**
+
+- "Implement US-07 and have QE verify it"
+- "Run the SWE/QE loop on this story"
+- "Verify this story's implementation, then fix what fails"
+
+**Features:**
+
+- Preflight on story status, open gates, "needs no code", and unfinished dependencies before spending tokens
+- Isolated git worktree on `story/<id>`, so your editor checkout stays untouched
+- Fresh read-only QE agent each round that returns a validated JSON report; QE edits to tracked files fail the round
+- Deterministic static checks for secrets and project-specific forbidden patterns
+- Same SWE session fixes defects; resumable after Ctrl-C, a gate, or the round limit
+- Repo rules live in `.story-loop.json` (example included for a docs-driven Electron project)
+
+**Requires:** Node 22.13+ and `CURSOR_API_KEY`. Each run spends Cursor usage; use `--dry-run` first.
+
+### vercel-deploy-claimable
 
 Deploy applications and websites to Vercel. Prefers git-push deploys on a linked project, falls back to the Vercel CLI, and uses `vercel deploy --temporary` when no login is available. Temporary deployments return a claim URL so users can keep them.
 

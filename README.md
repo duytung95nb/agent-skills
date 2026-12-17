@@ -159,7 +159,7 @@ React composition patterns that scale. Helps avoid boolean prop proliferation th
 
 ### swe-qe-story-loop
 
-Implement a user story with a software-engineer agent, verify it with a fresh quality-engineer agent, and loop defects back to the engineer until QE passes. Built on `@cursor/sdk` local agents and run from a CLI inside your repository.
+Implement a user story with a software-engineer agent, verify it with a fresh quality-engineer agent, loop defects back until QE passes, then open a GitHub pull request with a dedicated agent (`gemini-3-flash`). Built on `@cursor/sdk` local agents and run from a CLI inside your repository.
 
 **Use when:**
 
@@ -174,9 +174,10 @@ Implement a user story with a software-engineer agent, verify it with a fresh qu
 - Fresh read-only QE agent each round that returns a validated JSON report; QE edits to tracked files fail the round
 - Deterministic static checks for secrets and project-specific forbidden patterns
 - Same SWE session fixes defects; resumable after Ctrl-C, a gate, or the round limit
+- After QE PASS, a new PR agent pushes the story branch and opens a GitHub pull request (`--no-pr` to skip)
 - Repo rules live in `.story-loop.json` (example included for a docs-driven Electron project)
 
-**Requires:** Node 22.13+ and `CURSOR_API_KEY`. Each run spends Cursor usage; use `--dry-run` first.
+**Requires:** Node 22.13+, `CURSOR_API_KEY`, and `GH_TOKEN` when opening a PR. Each run spends Cursor usage; use `--dry-run` first.
 
 ### raise-github-pull-request
 

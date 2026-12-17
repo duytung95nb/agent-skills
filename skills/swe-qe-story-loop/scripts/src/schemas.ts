@@ -37,6 +37,20 @@ export const QeReportSchema = z.object({
 });
 export type QeReport = z.infer<typeof QeReportSchema>;
 
+export const PrReportSchema = z
+  .object({
+    status: z.enum(["created", "existing", "failed"]),
+    url: z.string().min(1).optional(),
+    title: z.string().optional(),
+    error: z.string().optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (value.status !== "failed" && !value.url) {
+      ctx.addIssue({ code: "custom", message: "url is required unless status is failed" });
+    }
+  });
+export type PrReport = z.infer<typeof PrReportSchema>;
+
 /** Extract the last fenced ```json block (or the last bare JSON object) from agent text. */
 export function extractJson(text: string): unknown {
   const fenced = [...text.matchAll(/```(?:json)?\s*\n([\s\S]*?)```/g)];
@@ -62,6 +76,22 @@ export function extractJson(text: string): unknown {
 
 export function parseQeReport(text: string): QeReport {
   return QeReportSchema.parse(extractJson(text));
+}
+
+export function parsePrReport(text: string): PrReport {
+  try {
+    return PrReportSchema.parse(extractJson(text));
+  } catch {
+    const start = text.lastIndexOf("{");
+    if (start >= 0) {
+      try {
+        return PrReportSchema.parse(JSON.parse(text.slice(start)));
+      } catch {
+        /* fall through */
+      }
+    }
+    throw new Error("no JSON report found in PR agent output");
+  }
 }
 
 /** A report only counts as PASS when nothing blocking is left in it. */

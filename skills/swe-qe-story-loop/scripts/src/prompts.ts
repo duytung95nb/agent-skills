@@ -6,6 +6,8 @@ export interface PromptCtx {
   storyFile: string;
   baseSha: string;
   cfg: StoryLoopConfig;
+  branch?: string;
+  prSkillDir?: string;
 }
 
 function bullets(items: string[]): string {
@@ -111,4 +113,41 @@ Finish your reply with exactly one fenced json block and nothing after it, match
 
 export function qeReformatPrompt(): string {
   return "Your last reply did not contain a valid report. Reply with only the single fenced json block in the required schema, based on the verification you already did. Do not run anything new.";
+}
+
+export function prPrompt(c: PromptCtx): string {
+  const skill = c.prSkillDir
+    ? `Follow the raise-github-pull-request skill at ${c.prSkillDir}/SKILL.md. Use its scripts (gather-pr-context.sh, git-with-token.sh, gh-with-token.sh). Do not run gh auth login.`
+    : `Authenticate with GH_TOKEN or GITHUB_TOKEN (environment or the repo .env / .env.local). Do not run gh auth login. Use gh for GitHub operations. Push with upstream set, then create the pull request. Never force-push, never push the default branch, never merge, never skip hooks, never put the token in a URL or log.`;
+  const branch = c.branch ? `Head branch: ${c.branch}` : "Head branch: the current checkout's branch.";
+
+  return `You raise a GitHub pull request for story ${c.storyId} after an independent quality engineer passed it.
+
+Story file: ${c.storyFile}
+${branch}
+Base commit of the work: ${c.baseSha}
+${skill}
+
+The user invoked the SWE/QE story loop, which opens a pull request on QE PASS. That is the request to push and create the PR.
+
+Rules:
+- Do not change product code. You may commit leftover story-status edits that belong on this branch, following the skill's commit rules.
+- Do not commit .env, credentials, or key files.
+- If a pull request is already open for this branch, push if needed and return that URL. Do not open a second one.
+- Title and body must cover every commit since the base branch, not only the latest. Mention that QE passed story ${c.storyId}.
+- Do not put secrets, tokens, or local absolute paths in the title or body.
+
+Finish your reply with exactly one fenced json block and nothing after it, matching:
+\`\`\`json
+{
+  "status": "created | existing | failed",
+  "url": "https://github.com/owner/repo/pull/N",
+  "title": "the pull request title",
+  "error": "only for failed"
+}
+\`\`\``;
+}
+
+export function prReformatPrompt(): string {
+  return "Your last reply did not contain a valid report. Reply with only the single fenced json block with status, url (unless failed), and optional title/error. Do not run anything new.";
 }

@@ -63,21 +63,39 @@ The runner does not take `PASS` on faith. It counts as a pass only if there is n
 
 Minor defects never loop back to the SWE.
 
+## PR report
+
+The PR agent ends with one fenced `json` block.
+
+```json
+{
+  "status": "created | existing | failed",
+  "url": "https://github.com/owner/repo/pull/12",
+  "title": "...",
+  "error": "only for failed"
+}
+```
+
+`created` and `existing` require `url`. `failed` fails the run (exit 2) even though QE already passed; `--resume` retries only the PR phase.
+
 ## Run directory
 
 ```text
 <repo>/.story-loop/runs/<id>/
-  state.json            phase, round, sweAgentId, baseSha, workdir, pending defects
+  state.json            phase, round, sweAgentId, baseSha, workdir, pending defects, prUrl
   qe-round-N.json       validated report
   qe-round-N.raw.txt    full QE reply
+  pr.json               PR agent report after QE PASS
+  pr.raw.txt            full PR agent reply
 <repo>.worktrees/<id>/  git worktree on branch story/<id> (worktree mode)
 ```
 
-`state.phase` is one of `implementing`, `verifying`, `fixing`, `finalizing`, `done`. `--resume` re-enters at the phase on disk, resuming the SWE session with `Agent.resume(sweAgentId)`.
+`state.phase` is one of `implementing`, `verifying`, `fixing`, `finalizing`, `raising-pr`, `done`. `--resume` re-enters at the phase on disk, resuming the SWE session with `Agent.resume(sweAgentId)`. The PR agent is always a new session.
 
 ## Design choices
 
-- **Cold QE, warm SWE.** QE has no memory, so it checks what is on disk. SWE keeps its context, so fixes build on the original reasoning.
+- **Cold QE, warm SWE, cold PR.** QE has no memory, so it checks what is on disk. SWE keeps its context, so fixes build on the original reasoning. The PR agent is a new session after PASS so it cannot rewrite the verified code under the guise of publishing.
+- **PR only after an effective PASS.** Finalize and commit run first. `--no-pr` skips publishing. `--model` does not change the PR agent; that stays `gemini-3-flash` unless `--pr-model` or `$STORY_LOOP_PR_MODEL` is set.
 - **Report in the reply, not a file.** QE needs no write permission, which keeps its read-only rule enforceable. The runner writes the files.
 - **Tamper check on tracked files only.** Test runs often create untracked output, so untracked changes only warn.
 - **Worktree beside the repo.** Test runners in the main checkout never scan it, and the editor checkout stays clean.

@@ -4,7 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Agent, type Run } from "@cursor/sdk";
 import { staticChecks, type ResolvedStory } from "./checks.js";
-import type { StoryLoopConfig } from "./config.js";
+import { resolvePrSkillDir, type StoryLoopConfig } from "./config.js";
 import {
   commitAll,
   createWorktree,
@@ -14,6 +14,8 @@ import {
   isClean,
 } from "./git.js";
 import {
+  prPrompt,
+  prReformatPrompt,
   qePrompt,
   qeReformatPrompt,
   sweContinuePrompt,
@@ -22,7 +24,14 @@ import {
   sweImplementPrompt,
   type PromptCtx,
 } from "./prompts.js";
-import { isEffectivePass, parseQeReport, type Defect, type QeReport } from "./schemas.js";
+import {
+  isEffectivePass,
+  parsePrReport,
+  parseQeReport,
+  type Defect,
+  type PrReport,
+  type QeReport,
+} from "./schemas.js";
 
 export const EXIT = { PASS: 0, STARTUP: 1, FAILED: 2, GATE: 3, PREFLIGHT: 4, INTERRUPTED: 130 } as const;
 
@@ -33,17 +42,19 @@ export interface LoopOptions {
   apiKey: string;
   sweModel: string;
   qeModel: string;
+  prModel: string;
   maxRounds: number;
   qeOnly: boolean;
   resume: boolean;
   inPlace: boolean;
   allowDirty: boolean;
   commit: boolean;
+  raisePr: boolean;
   quiet: boolean;
   baseOverride?: string;
 }
 
-type Phase = "implementing" | "verifying" | "fixing" | "finalizing" | "done";
+type Phase = "implementing" | "verifying" | "fixing" | "finalizing" | "raising-pr" | "done";
 
 interface State {
   storyId: string;
@@ -51,6 +62,7 @@ interface State {
   workdir: string;
   branch?: string;
   sweAgentId?: string;
+  prUrl?: string;
   phase: Phase;
   /** Number of QE rounds completed. */
   round: number;
@@ -87,6 +99,7 @@ export async function runStoryLoop(opts: LoopOptions): Promise<number> {
   const { repoRoot, story, cfg } = opts;
   const runDir = path.join(repoRoot, ".story-loop", "runs", story.id);
   const statePath = path.join(runDir, "state.json");
+  const prSkillDir = resolvePrSkillDir();
   await mkdir(runDir, { recursive: true });
   await excludeLocally(repoRoot, ".story-loop/");
 
@@ -96,6 +109,8 @@ export async function runStoryLoop(opts: LoopOptions): Promise<number> {
     storyFile: story.file,
     baseSha: state.baseSha,
     cfg,
+    ...(state.branch ? { branch: state.branch } : {}),
+    ...(prSkillDir ? { prSkillDir } : {}),
   });
   const save = () => writeFile(statePath, JSON.stringify(state, null, 2));
 
@@ -293,17 +308,32 @@ export async function runStoryLoop(opts: LoopOptions): Promise<number> {
           const made = commitAll(state.workdir, `${story.id}: implemented and verified (QE round ${state.round})`);
           console.error(made ? `[Git] committed on ${state.branch}` : "[Git] nothing to commit");
         }
-        state.phase = "done";
+        state.phase = opts.raisePr ? "raising-pr" : "done";
         await save();
-        console.error(`[DONE] ${story.id} passed QE in round ${state.round}`);
-        if (state.branch) {
-          console.error(`  review: git diff ${state.baseSha.slice(0, 7)}..${state.branch}`);
-          console.error(`  cleanup: git worktree remove ${state.workdir}`);
-        }
-        return EXIT.PASS;
+        if (state.phase === "done") return finish();
       }
 
-      if (state.phase === "done") return EXIT.PASS;
+      if (state.phase === "raising-pr") {
+        if (!opts.raisePr) {
+          state.phase = "done";
+          await save();
+          return finish();
+        }
+        const report = await runPr();
+        await writeFile(path.join(runDir, "pr.json"), JSON.stringify(report, null, 2));
+        if (report.status === "failed") {
+          throw new StopLoop(
+            EXIT.FAILED,
+            `QE passed but opening the pull request failed: ${report.error ?? "see pr.json"}`,
+          );
+        }
+        state.prUrl = report.url;
+        state.phase = "done";
+        await save();
+        return finish();
+      }
+
+      if (state.phase === "done") return finish();
     }
   }
 
@@ -343,6 +373,46 @@ export async function runStoryLoop(opts: LoopOptions): Promise<number> {
       console.error(`[QE:round-${round}] warning: untracked files changed during verification (build output?)`);
     }
     return report;
+  }
+
+  async function runPr(): Promise<PrReport> {
+    if (!process.env.GH_TOKEN && !process.env.GITHUB_TOKEN) {
+      console.error("[PR] warning: GH_TOKEN and GITHUB_TOKEN are unset; the PR agent will look in .env");
+    }
+    await using pr = await Agent.create({
+      apiKey: opts.apiKey,
+      model: { id: opts.prModel },
+      local: { cwd: state.workdir },
+    });
+    console.error(`[PR] agentId=${pr.agentId} model=${opts.prModel}`);
+
+    let text = await driveSend("PR:raise", pr, prPrompt(ctx()));
+    let report: PrReport;
+    try {
+      report = parsePrReport(text);
+    } catch (first) {
+      console.error(`[PR] report unreadable (${(first as Error).message}); asking once more`);
+      text = await driveSend("PR:reformat", pr, prReformatPrompt());
+      try {
+        report = parsePrReport(text);
+      } catch (second) {
+        await writeFile(path.join(runDir, "pr.raw.txt"), text);
+        throw new StopLoop(EXIT.FAILED, `PR agent gave no valid report: ${(second as Error).message}`);
+      }
+    }
+    await writeFile(path.join(runDir, "pr.raw.txt"), text);
+    console.error(`[PR] status=${report.status}${report.url ? ` url=${report.url}` : ""}`);
+    return report;
+  }
+
+  function finish(): number {
+    console.error(`[DONE] ${story.id} passed QE in round ${state.round}`);
+    if (state.prUrl) console.error(`  pull request: ${state.prUrl}`);
+    if (state.branch) {
+      console.error(`  review: git diff ${state.baseSha.slice(0, 7)}..${state.branch}`);
+      console.error(`  cleanup: git worktree remove ${state.workdir}`);
+    }
+    return EXIT.PASS;
   }
 
   async function driveSend(label: string, agent: SweAgent, prompt: string): Promise<string> {

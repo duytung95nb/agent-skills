@@ -1,5 +1,8 @@
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { z } from "zod";
 
 const ForbiddenRuleSchema = z.object({
@@ -87,4 +90,17 @@ export async function loadConfig(repoRoot: string, explicitPath?: string): Promi
   } catch (err) {
     throw new Error(`invalid config ${file}: ${(err as Error).message}`);
   }
+}
+
+/** raise-github-pull-request skill directory, if this checkout or an install has it. */
+export function resolvePrSkillDir(): string | undefined {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    process.env.STORY_LOOP_PR_SKILL_DIR,
+    path.resolve(here, "../../../raise-github-pull-request"),
+    path.join(homedir(), ".cursor/skills/raise-github-pull-request"),
+    path.join(homedir(), ".agents/skills/raise-github-pull-request"),
+    path.join(homedir(), ".claude/skills/raise-github-pull-request"),
+  ].filter((dir): dir is string => Boolean(dir));
+  return candidates.find((dir) => existsSync(path.join(dir, "SKILL.md")));
 }

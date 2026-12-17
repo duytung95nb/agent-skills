@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Runs a software-engineer agent and a fresh quality-engineer agent in a verify-and-fix loop for one user story, using @cursor/sdk.",
+  "description": "Runs a software-engineer agent, a fresh quality-engineer agent, and after QE PASS a pull-request agent, using @cursor/sdk.",
   "engines": {
     "node": ">=22.13"
   },

@@ -43,7 +43,7 @@ Requires `CURSOR_API_KEY` in the environment (Cursor Dashboard, Integrations). E
 **Options:**
 - `--dry-run` - preflight and print both prompts; calls nothing
 - `--max-rounds <n>` - QE rounds before giving up (default 3)
-- `--model <id>`, `--swe-model <id>`, `--qe-model <id>` - default `$STORY_LOOP_MODEL` or `composer-2.5`; `--list-models` shows valid ids
+- `--model <id>`, `--swe-model <id>`, `--qe-model <id>` - engineer defaults to `grok-4.7`, quality engineer to `grok-4.6`. `--model` or `$STORY_LOOP_MODEL` sets both. `--list-models` shows valid ids
 - `--qe-only` - skip implementation; verify existing work (use after pairing with the user in chat)
 - `--resume` - continue an interrupted, gated, or exhausted run
 - `--in-place`, `--allow-dirty`, `--base <sha>`, `--no-commit`

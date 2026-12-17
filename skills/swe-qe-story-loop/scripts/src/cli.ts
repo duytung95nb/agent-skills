@@ -15,9 +15,9 @@ Run it from inside the repository that holds the story.
 
 Options:
   --max-rounds <n>      QE rounds before giving up (default: config or 3)
-  --model <id>          Model for both agents (default: $STORY_LOOP_MODEL or composer-2.5)
-  --swe-model <id>      Model for the engineer only
-  --qe-model <id>       Model for the quality engineer only
+  --model <id>          Model for both agents (overrides the per-agent defaults)
+  --swe-model <id>      Engineer model (default: grok-4.7, else --model or $STORY_LOOP_MODEL)
+  --qe-model <id>       Quality-engineer model (default: grok-4.6, else --model or $STORY_LOOP_MODEL)
   --qe-only             Skip implementation; verify the current work, fix on failure
   --resume              Continue an interrupted or stopped run from .story-loop state
   --in-place            Work in this checkout instead of a git worktree
@@ -78,7 +78,10 @@ async function main(): Promise<number> {
   }
 
   const repoRoot = repoRootOf(process.cwd());
-  const cfg = await loadConfig(repoRoot, values.config ? path.resolve(values.config) : undefined);
+  const cfg = await loadConfig(
+    repoRoot,
+    values.config ? path.resolve(values.config) : undefined,
+  );
   const story = await resolveStory(repoRoot, storyArg, cfg);
 
   const problems = await preflight(repoRoot, story, cfg);
@@ -90,13 +93,25 @@ async function main(): Promise<number> {
     console.error(`[Preflight] ${story.id} ok (${story.file})`);
   }
 
-  const maxRounds = values["max-rounds"] ? Number.parseInt(values["max-rounds"], 10) : cfg.maxRounds;
-  if (!Number.isInteger(maxRounds) || maxRounds < 1) throw new Error("--max-rounds must be a positive integer");
+  const maxRounds = values["max-rounds"]
+    ? Number.parseInt(values["max-rounds"], 10)
+    : cfg.maxRounds;
+  if (!Number.isInteger(maxRounds) || maxRounds < 1)
+    throw new Error("--max-rounds must be a positive integer");
 
   if (values["dry-run"]) {
-    const ctx = { storyId: story.id, storyFile: story.file, baseSha: "<base-sha>", cfg };
-    process.stdout.write(`=== SWE implement prompt ===\n${sweImplementPrompt(ctx)}\n\n`);
-    process.stdout.write(`=== QE prompt (round 1) ===\n${qePrompt(ctx, [], 1)}\n`);
+    const ctx = {
+      storyId: story.id,
+      storyFile: story.file,
+      baseSha: "<base-sha>",
+      cfg,
+    };
+    process.stdout.write(
+      `=== SWE implement prompt ===\n${sweImplementPrompt(ctx)}\n\n`,
+    );
+    process.stdout.write(
+      `=== QE prompt (round 1) ===\n${qePrompt(ctx, [], 1)}\n`,
+    );
     return problems.length > 0 ? EXIT.PREFLIGHT : EXIT.PASS;
   }
 
@@ -105,15 +120,15 @@ async function main(): Promise<number> {
     for (const name of cfg.scrubEnv) delete process.env[name];
   }
 
-  const defaultModel = values.model ?? process.env.STORY_LOOP_MODEL ?? "composer-2.5";
+  const sharedModel = values.model ?? process.env.STORY_LOOP_MODEL;
   installSignalHandlers();
   return runStoryLoop({
     repoRoot,
     story,
     cfg,
     apiKey,
-    sweModel: values["swe-model"] ?? defaultModel,
-    qeModel: values["qe-model"] ?? defaultModel,
+    sweModel: values["swe-model"] ?? sharedModel ?? "grok-4.7",
+    qeModel: values["qe-model"] ?? sharedModel ?? "grok-4.6",
     maxRounds,
     qeOnly: values["qe-only"],
     resume: values.resume,
@@ -130,7 +145,9 @@ main().then(
   (err: unknown) => {
     if (err instanceof CursorAgentError) {
       // The run never started: auth, config, or network.
-      console.error(`startup failed: ${err.message} (retryable=${err.isRetryable})`);
+      console.error(
+        `startup failed: ${err.message} (retryable=${err.isRetryable})`,
+      );
     } else {
       console.error(`error: ${(err as Error).message}`);
     }

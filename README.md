@@ -178,6 +178,23 @@ Implement a user story with a software-engineer agent, verify it with a fresh qu
 
 **Requires:** Node 22.13+ and `CURSOR_API_KEY`. Each run spends Cursor usage; use `--dry-run` first.
 
+### raise-github-pull-request
+
+Open a GitHub pull request for the current branch with the GitHub CLI. Gathers branch, base, commits, and auth first, then pushes and opens the pull request only when the user asked.
+
+**Use when:**
+- "Raise a pull request"
+- "Open a PR"
+- "Create a PR for this branch"
+
+**Features:**
+- Read-only context script (branch vs default, dirty files, existing PR, secret-like paths)
+- Refuses to push the default branch, force-push, or include credential files
+- Title and body cover every commit since the base branch
+- Returns the existing pull request URL when the branch already has one
+
+**Requires:** `git`, `gh`, `python3`, and a GitHub token in `GH_TOKEN` (environment or `.env`). No `gh auth login`.
+
 ### vercel-deploy-claimable
 
 Deploy applications and websites to Vercel. Prefers git-push deploys on a linked project, falls back to the Vercel CLI, and uses `vercel deploy --temporary` when no login is available. Temporary deployments return a claim URL so users can keep them.

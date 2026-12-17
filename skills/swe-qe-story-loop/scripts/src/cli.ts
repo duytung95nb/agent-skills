@@ -16,8 +16,8 @@ Run it from inside the repository that holds the story.
 Options:
   --max-rounds <n>      QE rounds before giving up (default: config or 3)
   --model <id>          Model for both agents (overrides the per-agent defaults)
-  --swe-model <id>      Engineer model (default: grok-4.7, else --model or $STORY_LOOP_MODEL)
-  --qe-model <id>       Quality-engineer model (default: grok-4.6, else --model or $STORY_LOOP_MODEL)
+  --swe-model <id>      Engineer model (default: grok-4.7-high, else --model or $STORY_LOOP_MODEL)
+  --qe-model <id>       Quality-engineer model (default: cursor-grok-4.6-high, else --model or $STORY_LOOP_MODEL)
   --qe-only             Skip implementation; verify the current work, fix on failure
   --resume              Continue an interrupted or stopped run from .story-loop state
   --in-place            Work in this checkout instead of a git worktree
@@ -127,8 +127,8 @@ async function main(): Promise<number> {
     story,
     cfg,
     apiKey,
-    sweModel: values["swe-model"] ?? sharedModel ?? "grok-4.7",
-    qeModel: values["qe-model"] ?? sharedModel ?? "grok-4.6",
+    sweModel: values["swe-model"] ?? sharedModel ?? "grok-4.7-high",
+    qeModel: values["qe-model"] ?? sharedModel ?? "cursor-grok-4.6-high",
     maxRounds,
     qeOnly: values["qe-only"],
     resume: values.resume,

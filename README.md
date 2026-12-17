@@ -195,6 +195,29 @@ Deploy applications and websites to Vercel. Prefers git-push deploys on a linked
 npx skills add vercel-labs/agent-skills
 ```
 
+### From a local checkout
+
+`scripts/skills.sh` installs and updates skills from this checkout for Cursor, Claude Code, or any skills directory. It needs `bash`, and `rsync` for copy installs.
+
+```bash
+scripts/skills.sh list                                  # skills and where each is installed
+scripts/skills.sh install deploy-to-vercel              # copy into ~/.cursor/skills
+scripts/skills.sh install --all -t cursor -t claude     # several targets
+scripts/skills.sh install --all --link                  # symlink: `git pull` alone updates it
+scripts/skills.sh update                                # git pull --ff-only, then refresh installed copies
+scripts/skills.sh status                                # current / outdated / linked, per target
+scripts/skills.sh uninstall swe-qe-story-loop
+```
+
+Targets: `cursor` (`~/.cursor/skills`, the default for `install`), `claude` (`~/.claude/skills`), `agents` (`~/.agents/skills`), `project` (`./.cursor/skills`), or any path starting with `/`, `./`, `../` or `~`. `update`, `status`, and `uninstall` look in the first three unless you pass `--target`.
+
+Safety rules:
+- Copies carry a `.agent-skills-install` marker. `update` and `uninstall` touch only marked copies and symlinks into this checkout, never skills you installed some other way.
+- `install` skips an existing unmarked skill. `--force` moves it to `.agent-skills-backup/` next to the skills directory (not inside it, so it is not loaded as a duplicate), then installs.
+- `update` stops if `git pull --ff-only` fails. Fix the checkout, or pass `--no-pull` to refresh from what is on disk.
+- Installed `node_modules` are kept across updates, and removed only when a skill's `package.json` or lockfile changed.
+- `--dry-run` prints every change without making it.
+
 ## Usage
 
 Skills are automatically available once installed. The agent will use them when relevant tasks are detected.

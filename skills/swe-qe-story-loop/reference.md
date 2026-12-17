@@ -26,16 +26,16 @@ All fields are optional. Unknown fields are rejected.
 | `verifyCommands` | `[]` | Commands QE must run and report exit codes for. Empty means QE finds them |
 | `qeChecks` | `[]` | Extra checks QE performs, one sentence each |
 | `sweConstraints` | `[]` | Extra rules for the engineer |
-| `finalizeInstructions` | set status Done | What SWE does after PASS. `{{storyFile}}`, `{{storyId}}` are replaced |
-| `finalizeChecks` | `[]` | Shell commands that must exit 0 after finalize |
+| `finalizeInstructions` | set status Done | What SWE does after PASS. `{{storyFile}}`, `{{storyId}}` are replaced. Not run at the round limit |
+| `finalizeChecks` | `[]` | Shell commands that must exit 0 after finalize. Not run at the round limit |
 | `forbiddenContent` | `[]` | `{id, pattern, message, pathPattern?, excludePathPattern?}` regex rules over changed files, line by line |
 | `secretScan` | `true` | Built-in key patterns plus `.env*` (not `.env.example`) and `*.pem` |
-| `scrubEnv` | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` | Variables removed before agents start |
-| `maxRounds` | `3` | QE rounds |
+| `scrubEnv` | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` | Documented for tests; Task subagents inherit this chat's environment |
+| `maxRounds` | `3` | QE rounds. After the last FAIL, a PR is opened with remaining defects listed |
 
 ## QE report
 
-QE ends its reply with one fenced `json` block. The runner validates it with zod and, if it is missing or invalid, asks the same QE agent once to restate it.
+QE ends its reply with one fenced `json` block. The driver validates it and, if it is missing or invalid, asks the same QE agent once to restate it.
 
 ```json
 {
@@ -59,7 +59,7 @@ QE ends its reply with one fenced `json` block. The runner validates it with zod
 }
 ```
 
-The runner does not take `PASS` on faith. It counts as a pass only if there is no failed criterion, no `checksRun` entry with a non-zero exit code, no blocker or major defect, and no static-check defect. `unverifiable` criteria do not block a pass; they are printed and must be reported to the user.
+The driver does not take `PASS` on faith. It counts as a pass only if there is no failed criterion, no `checksRun` entry with a non-zero exit code, no blocker or major defect, and no static-check defect. `unverifiable` criteria do not block a pass; they are printed and must be reported to the user.
 
 Minor defects never loop back to the SWE.
 
@@ -76,41 +76,65 @@ The PR agent ends with one fenced `json` block.
 }
 ```
 
-`created` and `existing` require `url`. `failed` fails the run (exit 2) even though QE already passed; `--resume` retries only the PR phase.
+`created` and `existing` require `url`. `failed` fails the run (exit 2) even if the rest of the loop finished; `--resume` retries only the PR phase.
+
+After QE PASS, the PR title and body mention that QE passed. After the round limit, they must not claim a pass. The body includes a Remaining QE defects section copied from the last QE report.
 
 ## Run directory
 
 ```text
 <repo>/.story-loop/runs/<id>/
-  state.json            phase, round, sweAgentId, baseSha, workdir, pending defects, prUrl
+  state.json            phase, round, sweAgentId, baseSha, workdir, pending defects, prUrl, qePassed
+  prompt.txt            prompt for the current Task spin
+  last-reply.txt        written by the parent chat after each Task agent
   qe-round-N.json       validated report
   qe-round-N.raw.txt    full QE reply
-  pr.json               PR agent report after QE PASS
+  pending-defects.json  last blocking+minor defect list (also used at the round limit)
+  pr.json               PR agent report
   pr.raw.txt            full PR agent reply
 <repo>.worktrees/<id>/  git worktree on branch story/<id> (worktree mode)
 ```
 
-`state.phase` is one of `implementing`, `verifying`, `fixing`, `finalizing`, `raising-pr`, `done`. `--resume` re-enters at the phase on disk, resuming the SWE session with `Agent.resume(sweAgentId)`. The PR agent is always a new session.
+`state.phase` is one of `implementing`, `verifying`, `fixing`, `finalizing`, `raising-pr`, `done`. `--resume` re-enters at the phase on disk. The software-engineer Task agent is resumed with the id in `sweAgentId`. Each QE round and the PR agent are new Task agents in this chat.
+
+The driver stdout is one JSON object:
+
+```json
+{
+  "action": "spin | done | stop",
+  "label": "SWE:implement",
+  "role": "SWE | QE | PR",
+  "model": "grok-4.7-high",
+  "promptFile": ".../prompt.txt",
+  "workdir": "...",
+  "resume": null,
+  "subagentType": "generalPurpose",
+  "environment": "local"
+}
+```
+
+The parent chat starts that agent with the Task tool, then re-runs the driver with `--agent-reply` and `--agent-id`.
 
 ## Design choices
 
-- **Cold QE, warm SWE, cold PR.** QE has no memory, so it checks what is on disk. SWE keeps its context, so fixes build on the original reasoning. The PR agent is a new session after PASS so it cannot rewrite the verified code under the guise of publishing.
-- **PR only after an effective PASS.** Finalize and commit run first. `--no-pr` skips publishing. `--model` does not change the PR agent; that stays `gemini-3-flash` unless `--pr-model` or `$STORY_LOOP_PR_MODEL` is set.
-- **Report in the reply, not a file.** QE needs no write permission, which keeps its read-only rule enforceable. The runner writes the files.
+- **Cold QE, warm SWE, cold PR.** QE has no memory, so it checks what is on disk. SWE is resumed so fixes build on the original chat. The PR agent is a new chat so it cannot rewrite the verified (or exhausted) code under the guise of publishing.
+- **PR after PASS or after the round limit.** Finalize and Done status run only on PASS. At `--max-rounds` with remaining defects, skip finalize, commit the work, and open a PR that lists every remaining defect. `--no-pr` skips publishing. `--model` does not change the PR agent; that stays `gemini-3-flash` unless `--pr-model` or `$STORY_LOOP_PR_MODEL` is set.
+- **Report in the reply, not a file.** QE needs no write permission, which keeps its read-only rule enforceable. The driver writes the files.
 - **Tamper check on tracked files only.** Test runs often create untracked output, so untracked changes only warn.
-- **Worktree beside the repo.** Test runners in the main checkout never scan it, and the editor checkout stays clean.
-- **Gates stop the loop.** If the story says to stop at an open decision and the code guesses it, QE returns `BLOCKED_ON_GATE` and the runner exits 3 instead of fixing.
-- **Provider keys scrubbed.** Agents inherit the environment, so removing paid-provider keys makes tests that call real services fail instead of spending money.
+- **Worktree beside the repo.** Test runners in the main checkout never scan it, and the editor checkout stays clean. Task agents are told to use that workdir for every command.
+- **Gates stop the loop.** If the story says to stop at an open decision and the code guesses it, QE returns `BLOCKED_ON_GATE` and the driver exits 3 instead of publishing.
+- **Agents are Task subagents in this chat.** `run-story-loop.sh` is bash. It never starts `cursor-agent` and has no TypeScript. The parent session reads `action: spin` and starts `generalPurpose` local Task agents.
+- **Credentials stay out of prompts.** `check-keys.sh` reports only `ok` and the source for `GH_TOKEN` / `GITHUB_TOKEN`. Cursor auth is the current chat. GitHub tokens are loaded by `raise-github-pull-request` scripts at command time.
 
 ## Adapting to another repository
 
 1. Copy the example config, then edit `context`, `qeChecks`, `forbiddenContent`, and `finalizeInstructions` to that repo's rules.
 2. If stories are not markdown tables with a `Status` row, leave `preflight` out. Only the acceptance section is required.
 3. Put hard rules in `forbiddenContent` when a regex can catch them. Put judgment rules in `qeChecks`.
-4. Run `--dry-run` on one Ready story and read both prompts before the first real run.
+4. Run `--dry-run` on one Ready story and read the prompts before the first real run.
 
 ## Limits
 
 - Local runtime only, one story at a time. Parallel stories need separate worktrees, which `<id>` naming already gives, but each run needs its own invocation.
 - Verification needing another operating system, real hardware, or live credentials is reported `unverifiable`, never passed.
-- The runner is built on the `@cursor/sdk` beta (`^1.6.0`). Message types it does not handle are ignored.
+- Task model ids must be ones this Cursor session accepts. Defaults are `grok-4.7-high` (SWE), `cursor-grok-4.6-high` (QE), and `gemini-3-flash` (PR).

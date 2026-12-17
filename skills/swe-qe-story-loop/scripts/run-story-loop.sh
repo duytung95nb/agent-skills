@@ -1,29 +1,743 @@
 #!/bin/bash
-# Wrapper for the SWE <-> QE story loop. Run it from the root of the repository
-# that contains the story. Installs the runner's own dependencies on first use.
+# SWE / QE / PR driver. Deterministic work only: keys, preflight, worktree,
+# prompts, static checks, report parse. Does not start agents.
 #
-# Usage: run-story-loop.sh <story-file-or-id> [options]   (see --help)
-set -e
+# This session's parent agent reads the JSON on stdout and starts each agent
+# with the Task tool (local, this chat). Then it re-runs this script with
+# --agent-reply and --agent-id.
+#
+# Usage: run-story-loop.sh <story-file-or-id> [options]
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck disable=SC1091
+. "$SCRIPT_DIR/lib.sh"
+# shellcheck disable=SC1091
+. "$SCRIPT_DIR/prompts.sh"
 
-cleanup() { :; }
+storyloop_refuse_xtrace
+
+EXIT_PASS=0
+EXIT_STARTUP=1
+EXIT_FAILED=2
+EXIT_GATE=3
+EXIT_PREFLIGHT=4
+
+HELP='Usage: run-story-loop.sh <story-file-or-id> [options]
+
+Drives a software-engineer, quality-engineer, and pull-request loop.
+This script never starts agents. The parent Cursor chat starts each one
+with the Task tool using the JSON on stdout, then re-runs this script
+with --agent-reply <file> --agent-id <id>.
+
+Options:
+  --max-rounds <n>      QE rounds before giving up (default: config or 3)
+  --model <id>          Model for SWE and QE (does not change the PR agent)
+  --swe-model <id>      Engineer model (default: grok-4.7-high)
+  --qe-model <id>       Quality-engineer model (default: cursor-grok-4.6-high)
+  --pr-model <id>       Pull-request agent model (default: gemini-3-flash)
+  --qe-only             Skip implementation; verify the current work, fix on failure
+  --resume              Continue an interrupted or stopped run from .story-loop state
+  --in-place            Work in this checkout instead of a git worktree
+  --allow-dirty         With --in-place, start from a dirty tree
+  --base <sha>          Diff base for QE (default: HEAD when the run starts)
+  --no-commit           Do not commit the result on the story branch (worktree mode)
+  --no-pr               Skip opening a pull request after QE passes
+  --allow-paid-providers  Accepted for compatibility; Task subagents inherit this session
+  --config <path>       Config file (default: <repo>/.story-loop.json)
+  --dry-run             Resolve the story, run preflight, print the prompts, call nothing
+  --quiet               Do not print prompt paths twice
+  --agent-reply <file>  Full text of the last Task subagent
+  --agent-id <id>       Task agent id of the last subagent
+  -h, --help
+
+Exit codes: 0 next spin, QE passed, or round-limit PR opened (see qePassed),
+1 startup/config error, 2 run failed or PR failed, 3 blocked on a gate,
+4 preflight refused. When QE still fails at --max-rounds, the loop opens a
+PR that lists remaining defects instead of stopping.
+'
+
+MAX_ROUNDS=""
+MODEL=""
+SWE_MODEL=""
+QE_MODEL=""
+PR_MODEL=""
+QE_ONLY=0
+RESUME=0
+IN_PLACE=0
+ALLOW_DIRTY=0
+BASE_OVERRIDE=""
+COMMIT=1
+RAISE_PR=1
+DRY_RUN=0
+QUIET=0
+CONFIG_PATH=""
+AGENT_REPLY=""
+AGENT_ID=""
+STORY_ARG=""
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --max-rounds) MAX_ROUNDS="${2:-}"; shift 2 ;;
+    --model) MODEL="${2:-}"; shift 2 ;;
+    --swe-model) SWE_MODEL="${2:-}"; shift 2 ;;
+    --qe-model) QE_MODEL="${2:-}"; shift 2 ;;
+    --pr-model) PR_MODEL="${2:-}"; shift 2 ;;
+    --qe-only) QE_ONLY=1; shift ;;
+    --resume) RESUME=1; shift ;;
+    --in-place) IN_PLACE=1; shift ;;
+    --allow-dirty) ALLOW_DIRTY=1; shift ;;
+    --base) BASE_OVERRIDE="${2:-}"; shift 2 ;;
+    --no-commit) COMMIT=0; shift ;;
+    --no-pr) RAISE_PR=0; shift ;;
+    --allow-paid-providers) shift ;;
+    --config) CONFIG_PATH="${2:-}"; shift 2 ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    --quiet) QUIET=1; shift ;;
+    --agent-reply) AGENT_REPLY="${2:-}"; shift 2 ;;
+    --agent-id) AGENT_ID="${2:-}"; shift 2 ;;
+    -h|--help) printf '%s' "$HELP"; exit "$EXIT_PASS" ;;
+    --) shift; break ;;
+    -*) storyloop_die "unknown option $1" ;;
+    *)
+      if [ -z "$STORY_ARG" ]; then
+        STORY_ARG="$1"
+        shift
+      else
+        storyloop_die "unexpected argument $1"
+      fi
+      ;;
+  esac
+done
+
+if [ -z "$STORY_ARG" ]; then
+  printf '%s' "$HELP" >&2
+  exit "$EXIT_STARTUP"
+fi
+
+if [ -n "$AGENT_REPLY" ] && [ ! -f "$AGENT_REPLY" ]; then
+  storyloop_die "agent reply file does not exist"
+fi
+
+START_DIR="$(pwd)"
+REPO_ROOT="$(git -C "$START_DIR" rev-parse --show-toplevel 2>/dev/null || true)"
+[ -n "$REPO_ROOT" ] || REPO_ROOT="$START_DIR"
+
+if [ -z "$CONFIG_PATH" ]; then
+  CONFIG_PATH="$REPO_ROOT/.story-loop.json"
+fi
+
+TMP="$(mktemp -d)"
+cleanup() { rm -rf "$TMP"; }
 trap cleanup EXIT
 
-if ! command -v node >/dev/null 2>&1; then
-  echo "node is required (>= 22.13)." >&2
-  exit 1
+CONFIG_JSON="$TMP/config.json"
+if [ -f "$CONFIG_PATH" ]; then
+  storyloop_py load_config "$CONFIG_PATH" > "$CONFIG_JSON"
+else
+  if [ "$CONFIG_PATH" != "$REPO_ROOT/.story-loop.json" ]; then
+    storyloop_die "cannot read config $CONFIG_PATH"
+  fi
+  storyloop_py load_config "$CONFIG_PATH" > "$CONFIG_JSON"
 fi
 
-NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
-if [ "$NODE_MAJOR" -lt 22 ]; then
-  echo "node >= 22.13 is required for @cursor/sdk; found $(node -v)." >&2
-  exit 1
+STORY_JSON="$TMP/story.json"
+storyloop_py resolve_story "$REPO_ROOT" "$STORY_ARG" "$CONFIG_JSON" > "$STORY_JSON"
+STORY_ID="$(storyloop_json_get "$STORY_JSON" id)"
+STORY_FILE="$(storyloop_json_get "$STORY_JSON" file)"
+STORY_PATH="$(storyloop_json_get "$STORY_JSON" path)"
+
+PRE_JSON="$TMP/preflight.json"
+storyloop_py preflight "$REPO_ROOT" "$STORY_PATH" "$CONFIG_JSON" > "$PRE_JSON"
+PROBLEM_COUNT="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["problems"]))' "$PRE_JSON")"
+if [ "$PROBLEM_COUNT" != 0 ]; then
+  storyloop_log "[Preflight] $STORY_ID refused:"
+  python3 -c 'import json,sys; [print("  - "+p, file=sys.stderr) for p in json.load(open(sys.argv[1]))["problems"]]' "$PRE_JSON"
+  if [ "$DRY_RUN" != 1 ]; then
+    printf '{"action":"stop","code":%s,"message":"preflight refused"}\n' "$EXIT_PREFLIGHT"
+    exit "$EXIT_PREFLIGHT"
+  fi
+else
+  storyloop_log "[Preflight] $STORY_ID ok ($STORY_FILE)"
 fi
 
-if [ ! -x "$SCRIPT_DIR/node_modules/.bin/tsx" ]; then
-  echo "Installing story-loop dependencies in $SCRIPT_DIR ..." >&2
-  (cd "$SCRIPT_DIR" && npm install --no-audit --no-fund --loglevel=error) >&2
+if [ -z "$MAX_ROUNDS" ]; then
+  MAX_ROUNDS="$(storyloop_json_get "$CONFIG_JSON" maxRounds)"
+fi
+case "$MAX_ROUNDS" in
+  ''|*[!0-9]*) storyloop_die "--max-rounds must be a positive integer" ;;
+esac
+if [ "$MAX_ROUNDS" -lt 1 ]; then
+  storyloop_die "--max-rounds must be a positive integer"
 fi
 
-exec "$SCRIPT_DIR/node_modules/.bin/tsx" "$SCRIPT_DIR/src/cli.ts" "$@"
+SHARED_MODEL="${MODEL:-${STORY_LOOP_MODEL:-}}"
+SWE_MODEL="${SWE_MODEL:-${SHARED_MODEL:-grok-4.7-high}}"
+QE_MODEL="${QE_MODEL:-${SHARED_MODEL:-cursor-grok-4.6-high}}"
+PR_MODEL="${PR_MODEL:-${STORY_LOOP_PR_MODEL:-gemini-3-flash}}"
+
+check_keys_args=()
+[ "$RAISE_PR" = 0 ] && check_keys_args+=(--no-pr)
+check_keys_args+=(--repo "$REPO_ROOT")
+KEYS_JSON="$TMP/keys.json"
+set +e
+bash "$SCRIPT_DIR/check-keys.sh" "${check_keys_args[@]}" > "$KEYS_JSON"
+KEYS_CODE=$?
+set -e
+GH_OK="$(storyloop_json_get "$KEYS_JSON" githubToken.ok)"
+GH_NAME="$(storyloop_json_get "$KEYS_JSON" githubToken.name)"
+GH_SOURCE="$(storyloop_json_get "$KEYS_JSON" githubToken.source)"
+if [ "$RAISE_PR" = 1 ]; then
+  if [ "$GH_OK" = "true" ]; then
+    storyloop_log "[Keys] ${GH_NAME:-GH_TOKEN} ok ($GH_SOURCE)"
+  else
+    storyloop_log "[Keys] GH_TOKEN missing"
+  fi
+fi
+if [ "$DRY_RUN" != 1 ] && [ "$KEYS_CODE" != 0 ]; then
+  printf '{"action":"stop","code":%s,"message":"GH_TOKEN is not set. Export it or add it to .env in the repository. Do not paste the key into the chat."}\n' "$EXIT_STARTUP"
+  exit "$EXIT_STARTUP"
+fi
+
+PR_SKILL="$(storyloop_pr_skill_dir "$SCRIPT_DIR" || true)"
+
+if [ "$DRY_RUN" = 1 ]; then
+  echo "=== SWE implement prompt ==="
+  storyloop_swe_implement_prompt "<workdir>" "$STORY_ID" "$STORY_FILE" "$CONFIG_JSON"
+  echo
+  echo "=== QE prompt (round 1) ==="
+  echo '[]' > "$TMP/static.json"
+  storyloop_qe_prompt "<workdir>" "$STORY_ID" "$STORY_FILE" "$CONFIG_JSON" "<base-sha>" 1 "$TMP/static.json"
+  echo
+  echo "=== PR prompt (after QE PASS) ==="
+  storyloop_pr_prompt "<workdir>" "$STORY_ID" "$STORY_FILE" "<base-sha>" "story/$STORY_ID" "$PR_SKILL"
+  if [ "$PROBLEM_COUNT" != 0 ]; then
+    exit "$EXIT_PREFLIGHT"
+  fi
+  exit "$EXIT_PASS"
+fi
+
+RUN_DIR="$REPO_ROOT/.story-loop/runs/$STORY_ID"
+STATE_PATH="$RUN_DIR/state.json"
+mkdir -p "$RUN_DIR"
+storyloop_exclude_locally "$REPO_ROOT" ".story-loop/"
+cp "$CONFIG_JSON" "$RUN_DIR/config.json"
+CONFIG_JSON="$RUN_DIR/config.json"
+
+WORKDIR=""
+BRANCH=""
+PHASE=""
+ROUND=0
+SWE_AGENT_ID=""
+AWAITING=""
+LAST_AGENT_ID=""
+PR_URL=""
+BASE_SHA=""
+QE_TRACKED=""
+
+load_state_vars() {
+  WORKDIR="$(storyloop_json_get "$STATE_PATH" workdir)"
+  BRANCH="$(storyloop_json_get "$STATE_PATH" branch)"
+  PHASE="$(storyloop_json_get "$STATE_PATH" phase)"
+  ROUND="$(storyloop_json_get "$STATE_PATH" round)"
+  SWE_AGENT_ID="$(storyloop_json_get "$STATE_PATH" sweAgentId)"
+  AWAITING="$(storyloop_json_get "$STATE_PATH" awaiting)"
+  LAST_AGENT_ID="$(storyloop_json_get "$STATE_PATH" lastAgentId)"
+  PR_URL="$(storyloop_json_get "$STATE_PATH" prUrl)"
+  BASE_SHA="$(storyloop_json_get "$STATE_PATH" baseSha)"
+  QE_TRACKED="$(storyloop_json_get "$STATE_PATH" qeTracked)"
+  [ -n "$ROUND" ] || ROUND=0
+}
+
+save_patch() {
+  local patch="$RUN_DIR/state-patch.json"
+  printf '%s\n' "$1" > "$patch"
+  storyloop_py merge_state_file "$STATE_PATH" "$patch" >/dev/null
+  load_state_vars
+}
+
+emit_stop() {
+  local code="$1" message="$2"
+  storyloop_log "[runner] $message"
+  python3 - "$code" "$message" <<'PY'
+import json, sys
+json.dump({"action": "stop", "code": int(sys.argv[1]), "message": sys.argv[2]}, sys.stdout, indent=2)
+print()
+PY
+  exit "$code"
+}
+
+emit_done() {
+  local qe_passed remaining
+  qe_passed="$(storyloop_json_get "$STATE_PATH" qePassed)"
+  [ -n "$qe_passed" ] || qe_passed="true"
+  remaining="$RUN_DIR/pending-defects.json"
+  if [ "$qe_passed" = "true" ]; then
+    storyloop_log "[DONE] $STORY_ID passed QE in round $ROUND"
+  else
+    storyloop_log "[DONE] $STORY_ID did not pass QE after $ROUND round(s); published with remaining defects"
+  fi
+  [ -n "$PR_URL" ] && storyloop_log "  pull request: $PR_URL"
+  if [ -n "$BRANCH" ]; then
+    storyloop_log "  review: git diff ${BASE_SHA:0:7}..$BRANCH"
+    storyloop_log "  cleanup: git worktree remove $WORKDIR"
+  fi
+  python3 - "$STORY_ID" "$ROUND" "$PR_URL" "$BRANCH" "$WORKDIR" "$BASE_SHA" "$qe_passed" "$remaining" <<'PY'
+import json, os, sys
+story, round_, url, branch, workdir, base, qe_passed, defects_path = sys.argv[1:9]
+defects = []
+if qe_passed != "true" and os.path.isfile(defects_path):
+    defects = json.load(open(defects_path))
+json.dump({
+    "action": "done",
+    "code": 0,
+    "storyId": story,
+    "round": int(round_),
+    "qePassed": qe_passed == "true",
+    "prUrl": url or None,
+    "branch": branch or None,
+    "workdir": workdir,
+    "baseSha": base,
+    "remainingDefects": defects,
+}, sys.stdout, indent=2)
+print()
+PY
+  exit "$EXIT_PASS"
+}
+
+emit_spin() {
+  local label="$1" role="$2" model="$3" resume="${4:-}"
+  python3 - "$label" "$role" "$model" "$resume" "$RUN_DIR/prompt.txt" "$WORKDIR" "$RUN_DIR" "$STATE_PATH" <<'PY'
+import json, sys
+label, role, model, resume, prompt, workdir, rundir, state = sys.argv[1:9]
+json.dump({
+    "action": "spin",
+    "label": label,
+    "role": role,
+    "model": model,
+    "promptFile": prompt,
+    "workdir": workdir,
+    "resume": resume or None,
+    "subagentType": "generalPurpose",
+    "environment": "local",
+    "runDir": rundir,
+    "stateFile": state,
+}, sys.stdout, indent=2)
+print()
+PY
+  storyloop_log "[$label] model=$model"
+  [ -n "$resume" ] && storyloop_log "[$label] resume=$resume"
+  [ "$QUIET" = 1 ] || storyloop_log "[$label] prompt=$RUN_DIR/prompt.txt workdir=$WORKDIR"
+  exit "$EXIT_PASS"
+}
+
+write_and_spin_swe() {
+  local label="$1" kind="$2"
+  if [ "$kind" = "implement" ]; then
+    storyloop_swe_implement_prompt "$WORKDIR" "$STORY_ID" "$STORY_FILE" "$CONFIG_JSON" > "$RUN_DIR/prompt.txt"
+  elif [ "$kind" = "continue" ]; then
+    storyloop_swe_continue_prompt "$WORKDIR" "$STORY_ID" "$STORY_FILE" > "$RUN_DIR/prompt.txt"
+  elif [ "$kind" = "fix" ]; then
+    storyloop_json_get "$STATE_PATH" pendingDefects > "$RUN_DIR/pending-defects.json"
+    storyloop_swe_fix_prompt "$WORKDIR" "$STORY_ID" "$STORY_FILE" "$ROUND" "$RUN_DIR/pending-defects.json" > "$RUN_DIR/prompt.txt"
+  else
+    storyloop_swe_finalize_prompt "$WORKDIR" "$STORY_ID" "$STORY_FILE" "$CONFIG_JSON" "$ROUND" > "$RUN_DIR/prompt.txt"
+  fi
+  save_patch "$(python3 - "$label" <<'PY'
+import json, sys
+print(json.dumps({"awaiting": sys.argv[1]}))
+PY
+)"
+  emit_spin "$label" "SWE" "$SWE_MODEL" "$SWE_AGENT_ID"
+}
+
+write_and_spin_qe() {
+  local round="$1" reformat="${2:-}"
+  if [ -n "$reformat" ]; then
+    storyloop_qe_reformat_prompt "$WORKDIR" > "$RUN_DIR/prompt.txt"
+    save_patch "$(python3 - "$round" <<'PY'
+import json, sys
+print(json.dumps({"awaiting": "QE:round-%s:reformat" % sys.argv[1]}))
+PY
+)"
+    emit_spin "QE:round-$round:reformat" "QE" "$QE_MODEL" "$LAST_AGENT_ID"
+  fi
+  storyloop_py static_checks "$WORKDIR" "$BASE_SHA" "$CONFIG_JSON" > "$RUN_DIR/static-round-$round.json"
+  local n
+  n="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))))' "$RUN_DIR/static-round-$round.json")"
+  storyloop_log "[Static] $n violation(s)"
+  local tracked
+  tracked="$(storyloop_fingerprint "$WORKDIR" | awk '{print $1}')"
+  save_patch "$(python3 - "$tracked" "$round" <<'PY'
+import json, sys
+print(json.dumps({"qeTracked": sys.argv[1], "awaiting": "QE:round-%s" % sys.argv[2]}))
+PY
+)"
+  storyloop_qe_prompt "$WORKDIR" "$STORY_ID" "$STORY_FILE" "$CONFIG_JSON" "$BASE_SHA" "$round" "$RUN_DIR/static-round-$round.json" > "$RUN_DIR/prompt.txt"
+  emit_spin "QE:round-$round" "QE" "$QE_MODEL" ""
+}
+
+commit_story_work() {
+  local message="$1"
+  if [ -n "$BRANCH" ] && [ "$(storyloop_json_get "$STATE_PATH" commit)" = "true" ]; then
+    if storyloop_commit_all "$WORKDIR" "$message"; then
+      storyloop_log "[Git] committed on $BRANCH"
+    else
+      storyloop_log "[Git] nothing to commit"
+    fi
+  fi
+}
+
+enter_exhausted_publish() {
+  storyloop_log "[runner] $STORY_ID still failing after $ROUND QE round(s); opening a PR that lists remaining defects"
+  save_patch '{"qePassed": false, "awaiting": ""}'
+  storyloop_json_get "$STATE_PATH" pendingDefects > "$RUN_DIR/pending-defects.json"
+  commit_story_work "$STORY_ID: implementation after $ROUND QE rounds (remaining defects)"
+  if [ "$(storyloop_json_get "$STATE_PATH" raisePr)" = "true" ]; then
+    save_patch '{"phase":"raising-pr","awaiting":""}'
+  else
+    save_patch '{"phase":"done","awaiting":""}'
+  fi
+  load_state_vars
+}
+
+write_and_spin_pr() {
+  local reformat="${1:-}" defects=""
+  if [ -n "$reformat" ]; then
+    storyloop_pr_reformat_prompt "$WORKDIR" > "$RUN_DIR/prompt.txt"
+    save_patch '{"awaiting":"PR:reformat"}'
+    emit_spin "PR:reformat" "PR" "$PR_MODEL" "$LAST_AGENT_ID"
+  fi
+  if [ "$(storyloop_json_get "$STATE_PATH" qePassed)" = "false" ]; then
+    storyloop_json_get "$STATE_PATH" pendingDefects > "$RUN_DIR/pending-defects.json"
+    defects="$RUN_DIR/pending-defects.json"
+  fi
+  storyloop_pr_prompt "$WORKDIR" "$STORY_ID" "$STORY_FILE" "$BASE_SHA" "$BRANCH" "$PR_SKILL" "$defects" > "$RUN_DIR/prompt.txt"
+  save_patch '{"awaiting":"PR:raise"}'
+  emit_spin "PR:raise" "PR" "$PR_MODEL" ""
+}
+
+init_state() {
+  local workdir="$1" branch="${2:-}"
+  local sha
+  sha="${BASE_OVERRIDE:-$(storyloop_head_sha "$workdir")}"
+  local phase="implementing"
+  [ "$QE_ONLY" = 1 ] && phase="verifying"
+  python3 - "$STATE_PATH" "$STORY_ID" "$sha" "$workdir" "$branch" "$phase" "$MAX_ROUNDS" "$SWE_MODEL" "$QE_MODEL" "$PR_MODEL" "$COMMIT" "$RAISE_PR" "$IN_PLACE" <<'PY'
+import json, sys
+path, story, sha, workdir, branch, phase, rounds, swe, qe, pr, commit, raise_pr, in_place = sys.argv[1:14]
+state = {
+    "storyId": story,
+    "baseSha": sha,
+    "workdir": workdir,
+    "phase": phase,
+    "round": 0,
+    "pendingDefects": [],
+    "awaiting": "",
+    "maxRounds": int(rounds),
+    "sweModel": swe,
+    "qeModel": qe,
+    "prModel": pr,
+    "commit": commit == "1",
+    "raisePr": raise_pr == "1",
+    "inPlace": in_place == "1",
+}
+if branch:
+    state["branch"] = branch
+open(path, "w", encoding="utf-8").write(json.dumps(state, indent=2) + "\n")
+PY
+  load_state_vars
+}
+
+if [ -f "$STATE_PATH" ]; then
+  load_state_vars
+  NEVER_STARTED=0
+  if [ "$PHASE" = "implementing" ] && [ "$ROUND" = "0" ] && [ -z "$SWE_AGENT_ID" ] && [ -z "$AWAITING" ]; then
+    NEVER_STARTED=1
+  fi
+  if [ "$RESUME" != 1 ] && [ "$NEVER_STARTED" != 1 ] && [ -z "$AGENT_REPLY" ]; then
+    emit_stop "$EXIT_PREFLIGHT" "state already exists at $STATE_PATH. Use --resume to continue, or delete $RUN_DIR to start over."
+  fi
+  if [ ! -d "$WORKDIR" ]; then
+    emit_stop "$EXIT_PREFLIGHT" "working directory $WORKDIR from the earlier run is gone"
+  fi
+  if [ "$RESUME" = 1 ] && [ -n "$MAX_ROUNDS" ]; then
+    save_patch "$(python3 - "$MAX_ROUNDS" <<'PY'
+import json, sys
+print(json.dumps({"maxRounds": int(sys.argv[1])}))
+PY
+)"
+  fi
+else
+  if [ "$RESUME" = 1 ]; then
+    emit_stop "$EXIT_PREFLIGHT" "--resume given but no state at $STATE_PATH"
+  fi
+  if [ "$IN_PLACE" != 1 ]; then
+    if ! storyloop_is_clean "$REPO_ROOT" '^\.story-loop/'; then
+      emit_stop "$EXIT_PREFLIGHT" "the working tree has uncommitted changes. Worktree mode starts from HEAD, so commit or stash first, or use --in-place."
+    fi
+    BRANCH="story/$STORY_ID"
+    WORKDIR="$(cd "$(dirname "$REPO_ROOT")" && pwd)/$(basename "$REPO_ROOT").worktrees/$STORY_ID"
+    storyloop_create_worktree "$REPO_ROOT" "$WORKDIR" "$BRANCH"
+    if [ ! -f "$WORKDIR/$STORY_FILE" ]; then
+      emit_stop "$EXIT_PREFLIGHT" "$STORY_FILE is not committed at HEAD, so the worktree cannot see it"
+    fi
+    init_state "$WORKDIR" "$BRANCH"
+  else
+    if [ "$QE_ONLY" != 1 ] && [ "$ALLOW_DIRTY" != 1 ]; then
+      if ! storyloop_is_clean "$REPO_ROOT" '^\.story-loop/'; then
+        emit_stop "$EXIT_PREFLIGHT" "the working tree has uncommitted changes. Commit them, pass --allow-dirty, or use --qe-only to verify existing work."
+      fi
+    fi
+    init_state "$REPO_ROOT"
+  fi
+fi
+
+# Resume may raise the round cap stored in state.
+if [ -n "$(storyloop_json_get "$STATE_PATH" maxRounds)" ]; then
+  MAX_ROUNDS="$(storyloop_json_get "$STATE_PATH" maxRounds)"
+fi
+SWE_MODEL="$(storyloop_json_get "$STATE_PATH" sweModel)"
+QE_MODEL="$(storyloop_json_get "$STATE_PATH" qeModel)"
+PR_MODEL="$(storyloop_json_get "$STATE_PATH" prModel)"
+[ -n "$SWE_MODEL" ] || SWE_MODEL="grok-4.7-high"
+[ -n "$QE_MODEL" ] || QE_MODEL="cursor-grok-4.6-high"
+[ -n "$PR_MODEL" ] || PR_MODEL="gemini-3-flash"
+
+storyloop_log "[runner] $STORY_ID workdir=$WORKDIR base=${BASE_SHA:0:7} phase=$PHASE"
+
+process_reply() {
+  local label="$AWAITING"
+  [ -n "$label" ] || emit_stop "$EXIT_STARTUP" "got --agent-reply but nothing is awaiting"
+  [ -n "$AGENT_ID" ] || emit_stop "$EXIT_STARTUP" "--agent-id is required with --agent-reply"
+  save_patch "$(python3 - "$AGENT_ID" <<'PY'
+import json, sys
+print(json.dumps({"lastAgentId": sys.argv[1]}))
+PY
+)"
+  case "$label" in
+    SWE:*)
+      save_patch "$(python3 - "$AGENT_ID" <<'PY'
+import json, sys
+print(json.dumps({"sweAgentId": sys.argv[1], "lastAgentId": sys.argv[1], "awaiting": ""}))
+PY
+)"
+      case "$label" in
+        SWE:finalize)
+          local cmd
+          python3 -c 'import json,sys; [print(c) for c in json.load(open(sys.argv[1])).get("finalizeChecks") or []]' "$CONFIG_JSON" > "$TMP/finalize-cmds.txt"
+          while IFS= read -r cmd || [ -n "$cmd" ]; do
+            [ -z "$cmd" ] && continue
+            storyloop_log "[Finalize] $cmd"
+            if ! (cd "$WORKDIR" && bash -lc "$cmd"); then
+              emit_stop "$EXIT_FAILED" "finalize check failed: $cmd"
+            fi
+          done < "$TMP/finalize-cmds.txt"
+          commit_story_work "$STORY_ID: implemented and verified (QE round $ROUND)"
+          if [ "$(storyloop_json_get "$STATE_PATH" raisePr)" = "true" ]; then
+            save_patch '{"phase":"raising-pr","awaiting":"","qePassed": true}'
+          else
+            save_patch '{"phase":"done","awaiting":"","qePassed": true}'
+          fi
+          ;;
+        *)
+          save_patch '{"phase":"verifying","awaiting":""}'
+          ;;
+      esac
+      ;;
+    QE:round-*:reformat|QE:round-*)
+      local round raw parsed
+      round="${label#QE:round-}"
+      round="${round%:reformat}"
+      raw="$RUN_DIR/qe-round-$round.raw.txt"
+      cp "$AGENT_REPLY" "$raw"
+      set +e
+      storyloop_py parse_qe "$raw" > "$TMP/qe-parsed.json"
+      local parse_code=$?
+      set -e
+      if [ "$parse_code" != 0 ]; then
+        case "$label" in
+          *:reformat)
+            emit_stop "$EXIT_FAILED" "QE gave no valid report: see $raw"
+            ;;
+          *)
+            storyloop_log "[QE:round-$round] report unreadable; asking once more"
+            LAST_AGENT_ID="$AGENT_ID"
+            write_and_spin_qe "$round" reformat
+            ;;
+        esac
+      fi
+      python3 -c 'import json,sys; json.dump(json.load(open(sys.argv[1]))["report"], open(sys.argv[2],"w"), indent=2)' "$TMP/qe-parsed.json" "$RUN_DIR/qe-round-$round.json"
+      local after
+      after="$(storyloop_fingerprint "$WORKDIR" | awk '{print $1}')"
+      if [ -n "$QE_TRACKED" ] && [ "$after" != "$QE_TRACKED" ]; then
+        emit_stop "$EXIT_FAILED" "QE round $round changed tracked files. Its verdict cannot be trusted. Inspect with git diff, undo, and re-run with --resume."
+      fi
+      local verdict criteria blocking static_file
+      static_file="$RUN_DIR/static-round-$round.json"
+      [ -f "$static_file" ] || { echo '[]' > "$static_file"; }
+      verdict="$(storyloop_json_get "$RUN_DIR/qe-round-$round.json" verdict)"
+      criteria="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["criteria"]))' "$RUN_DIR/qe-round-$round.json")"
+      python3 - "$RUN_DIR/qe-round-$round.json" "$static_file" "$RUN_DIR/pending-defects.json" <<'PY'
+import json, sys
+report = json.load(open(sys.argv[1]))
+static = json.load(open(sys.argv[2]))
+pending = list(static) + list(report.get("defects") or [])
+json.dump(pending, open(sys.argv[3], "w"), indent=2)
+for u in report.get("criteria") or []:
+    if u.get("status") == "unverifiable":
+        print("  unverifiable: %s (%s)" % (u.get("criterion"), u.get("evidence")), file=sys.stderr)
+PY
+      blocking="$(python3 -c 'import json,sys; print(sum(1 for d in json.load(open(sys.argv[1])) if d.get("severity")!="minor"))' "$RUN_DIR/pending-defects.json")"
+      storyloop_log "[QE:round-$round] verdict=$verdict criteria=$criteria blocking=$blocking"
+      if [ "$verdict" = "BLOCKED_ON_GATE" ]; then
+        local gate
+        gate="$(storyloop_json_get "$RUN_DIR/qe-round-$round.json" gateId)"
+        save_patch "$(python3 - "$round" <<'PY'
+import json, sys
+print(json.dumps({"round": int(sys.argv[1]), "awaiting": ""}))
+PY
+)"
+        emit_stop "$EXIT_GATE" "blocked on ${gate:-an open decision}. Record the answer, then run again with --resume."
+      fi
+      local effective static_n
+      effective="$(storyloop_json_get "$TMP/qe-parsed.json" effectivePass)"
+      static_n="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))))' "$RUN_DIR/static-round-$round.json" 2>/dev/null || echo 0)"
+      [ -f "$RUN_DIR/static-round-$round.json" ] || static_n=0
+      if [ "$effective" = "true" ] && [ "$static_n" = "0" ]; then
+        python3 - "$STATE_PATH" "$round" <<'PY'
+import json, sys
+st = json.load(open(sys.argv[1]))
+st["round"] = int(sys.argv[2])
+st["phase"] = "finalizing"
+st["pendingDefects"] = []
+st["awaiting"] = ""
+st["qePassed"] = True
+open(sys.argv[1], "w", encoding="utf-8").write(json.dumps(st, indent=2) + "\n")
+PY
+        load_state_vars
+      else
+        python3 - "$STATE_PATH" "$round" "$RUN_DIR/pending-defects.json" <<'PY'
+import json, sys
+st = json.load(open(sys.argv[1]))
+st["round"] = int(sys.argv[2])
+st["phase"] = "fixing"
+st["pendingDefects"] = json.load(open(sys.argv[3]))
+st["awaiting"] = ""
+open(sys.argv[1], "w", encoding="utf-8").write(json.dumps(st, indent=2) + "\n")
+PY
+        load_state_vars
+        python3 -c 'import json,sys
+d=json.load(open(sys.argv[1]))
+for x in d:
+    if x.get("severity")=="minor":
+        continue
+    loc=(x.get("file") or "") + ((":"+str(x["line"])) if x.get("line") else "")
+    print("  %s [%s] %s %s" % (x.get("id"), x.get("severity"), loc, x.get("observed","")), file=sys.stderr)
+' "$RUN_DIR/pending-defects.json"
+        if [ "$ROUND" -ge "$MAX_ROUNDS" ]; then
+          enter_exhausted_publish
+        fi
+      fi
+      ;;
+    PR:raise|PR:reformat)
+      local raw="$RUN_DIR/pr.raw.txt"
+      cp "$AGENT_REPLY" "$raw"
+      set +e
+      storyloop_py parse_pr "$raw" > "$RUN_DIR/pr.json"
+      local parse_code=$?
+      set -e
+      if [ "$parse_code" != 0 ]; then
+        case "$label" in
+          PR:reformat)
+            emit_stop "$EXIT_FAILED" "PR agent gave no valid report: see $raw"
+            ;;
+          *)
+            storyloop_log "[PR] report unreadable; asking once more"
+            LAST_AGENT_ID="$AGENT_ID"
+            write_and_spin_pr reformat
+            ;;
+        esac
+      fi
+      local status url
+      status="$(storyloop_json_get "$RUN_DIR/pr.json" status)"
+      url="$(storyloop_json_get "$RUN_DIR/pr.json" url)"
+      storyloop_log "[PR] status=$status${url:+ url=$url}"
+      if [ "$status" = "failed" ]; then
+        local err
+        err="$(storyloop_json_get "$RUN_DIR/pr.json" error)"
+        emit_stop "$EXIT_FAILED" "opening the pull request failed: ${err:-see pr.json}"
+      fi
+      save_patch "$(python3 - "$url" <<'PY'
+import json, sys
+print(json.dumps({"prUrl": sys.argv[1], "phase": "done", "awaiting": ""}))
+PY
+)"
+      ;;
+    *)
+      emit_stop "$EXIT_STARTUP" "unknown awaiting label $label"
+      ;;
+  esac
+}
+
+if [ -n "$AGENT_REPLY" ]; then
+  process_reply
+fi
+
+# Re-emit a spin that was already prepared (interrupt / --resume).
+if [ -n "$AWAITING" ] && [ -z "$AGENT_REPLY" ]; then
+  if [ ! -f "$RUN_DIR/prompt.txt" ]; then
+    emit_stop "$EXIT_FAILED" "awaiting $AWAITING but prompt.txt is missing; delete $RUN_DIR and start over"
+  fi
+  case "$AWAITING" in
+    SWE:*) emit_spin "$AWAITING" "SWE" "$SWE_MODEL" "$SWE_AGENT_ID" ;;
+    QE:*:reformat) emit_spin "$AWAITING" "QE" "$QE_MODEL" "$LAST_AGENT_ID" ;;
+    QE:*) emit_spin "$AWAITING" "QE" "$QE_MODEL" "" ;;
+    PR:reformat) emit_spin "$AWAITING" "PR" "$PR_MODEL" "$LAST_AGENT_ID" ;;
+    PR:*) emit_spin "$AWAITING" "PR" "$PR_MODEL" "" ;;
+    *) emit_stop "$EXIT_STARTUP" "unknown awaiting label $AWAITING" ;;
+  esac
+fi
+
+advance() {
+  load_state_vars
+  case "$PHASE" in
+    implementing)
+      if [ -n "$SWE_AGENT_ID" ]; then
+        write_and_spin_swe "SWE:implement" continue
+      else
+        write_and_spin_swe "SWE:implement" implement
+      fi
+      ;;
+    fixing)
+      if [ "$ROUND" -ge "$MAX_ROUNDS" ]; then
+        enter_exhausted_publish
+        advance
+        return
+      fi
+      write_and_spin_swe "SWE:fix-$ROUND" fix
+      ;;
+    verifying)
+      write_and_spin_qe "$((ROUND + 1))"
+      ;;
+    finalizing)
+      write_and_spin_swe "SWE:finalize" finalize
+      ;;
+    raising-pr)
+      if [ "$(storyloop_json_get "$STATE_PATH" raisePr)" != "true" ]; then
+        save_patch '{"phase":"done"}'
+        load_state_vars
+        emit_done
+      fi
+      write_and_spin_pr
+      ;;
+    done)
+      emit_done
+      ;;
+    *)
+      emit_stop "$EXIT_STARTUP" "unknown phase $PHASE"
+      ;;
+  esac
+}
+
+advance

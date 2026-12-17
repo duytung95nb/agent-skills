@@ -1,0 +1,279 @@
+#!/bin/bash
+# Prompt builders for SWE, QE, and PR. Source after lib.sh.
+# Writes a prompt to stdout. Defects JSON is concatenated from a file, never interpolated.
+
+storyloop_bullets() {
+  if [ "$#" -eq 0 ]; then
+    echo "- (none configured)"
+    return
+  fi
+  local item
+  for item in "$@"; do
+    printf -- '- %s\n' "$item"
+  done
+}
+
+storyloop_secret_rule() {
+  echo "Do not read, print, copy, or search for API keys, tokens, environment dumps, or .env files. Those values are not part of this task."
+}
+
+storyloop_workdir_header() {
+  cat <<EOF
+You are a subagent in the user's current Cursor chat session.
+
+Mandatory working directory:
+$1
+
+All file, git, test, and shell commands must run in that directory. Do not edit any other checkout.
+
+EOF
+}
+
+storyloop_context_block() {
+  local cfg="$1"
+  echo "Read before working:"
+  echo "- AGENTS.md (repo root, and any AGENTS.md in a directory you touch)"
+  python3 - "$cfg" <<'PY'
+import json, sys
+cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+items = cfg.get("context") or []
+if not items:
+    sys.exit(0)
+for i in items:
+    print(f"- {i}")
+PY
+}
+
+storyloop_json_list_bullets() {
+  python3 - "$1" "$2" <<'PY'
+import json, sys
+cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+key = sys.argv[2]
+items = cfg.get(key) or []
+if not items:
+    print("- (none configured)")
+else:
+    for i in items:
+        print(f"- {i}")
+PY
+}
+
+storyloop_section_names() {
+  storyloop_json_get "$1" "sections.$2"
+}
+
+storyloop_swe_implement_prompt() {
+  local workdir="$1" story_id="$2" story_file="$3" cfg="$4"
+  local acc prompt plan
+  acc="$(storyloop_json_get "$cfg" sections.acceptance)"
+  prompt="$(storyloop_json_get "$cfg" sections.prompt)"
+  plan="$(storyloop_json_get "$cfg" sections.plan)"
+  storyloop_workdir_header "$workdir"
+  cat <<EOF
+You are the software engineer for story ${story_id}.
+
+Story file: ${story_file}
+$(storyloop_context_block "$cfg")
+
+Implement the story.
+- Follow the story's "${prompt}" and "${plan}" sections. Satisfy every "${acc}" check.
+- Stay inside this story's scope. Leave anything that belongs to another story alone.
+- If the story names an open decision, gate, or external dependency, stop and say so. Do not invent its answer in code.
+- Write automated tests for the logic you add and run them. Report only behavior the tests show.
+$(storyloop_json_list_bullets "$cfg" sweConstraints)
+- Do NOT mark the story Done and do NOT edit status tracking. An independent quality engineer verifies your work first.
+- Do not commit. Leave changes in the working tree.
+- $(storyloop_secret_rule)
+
+When finished, list what you changed and the exact commands you ran with their results.
+EOF
+}
+
+storyloop_swe_continue_prompt() {
+  local workdir="$1" story_id="$2" story_file="$3"
+  storyloop_workdir_header "$workdir"
+  cat <<EOF
+Your previous session on story ${story_id} (${story_file}) was interrupted. Check the working tree against the story, finish the implementation, run the tests, and report as before. Do not mark the story Done. $(storyloop_secret_rule)
+EOF
+}
+
+storyloop_swe_fix_prompt() {
+  local workdir="$1" story_id="$2" story_file="$3" round="$4" defects_file="$5"
+  storyloop_workdir_header "$workdir"
+  cat <<EOF
+An independent quality engineer verified story ${story_id} (${story_file}) and found problems in round ${round}.
+
+Defects (JSON):
+\`\`\`json
+EOF
+  cat "$defects_file"
+  cat <<EOF
+
+\`\`\`
+
+Fix every blocker and major defect at its root cause. Do not special-case the check that failed. Re-run the repro command for each defect and the full test suite. If you believe a defect is wrong, do not argue in prose only: show the command output that proves it. Do not mark the story Done. Report what you changed and the commands you ran. $(storyloop_secret_rule)
+EOF
+}
+
+storyloop_swe_finalize_prompt() {
+  local workdir="$1" story_id="$2" story_file="$3" cfg="$4" round="$5"
+  local instructions
+  instructions="$(storyloop_json_get "$cfg" finalizeInstructions)"
+  instructions="${instructions//\{\{storyFile\}\}/$story_file}"
+  instructions="${instructions//\{\{storyId\}\}/$story_id}"
+  storyloop_workdir_header "$workdir"
+  cat <<EOF
+The quality engineer passed story ${story_id} in round ${round}. Finalize the records now.
+
+${instructions}
+
+Touch only status and documentation records. Do not change product code in this step. Report which files you edited. $(storyloop_secret_rule)
+EOF
+}
+
+storyloop_qe_prompt() {
+  local workdir="$1" story_id="$2" story_file="$3" cfg="$4" base_sha="$5" round="$6" static_file="$7"
+  local acc
+  acc="$(storyloop_json_get "$cfg" sections.acceptance)"
+  storyloop_workdir_header "$workdir"
+  cat <<EOF
+You are an independent quality engineer verifying story ${story_id}. This is verification round ${round}. You did not write this code and you have no memory of earlier rounds.
+
+Story file: ${story_file}
+Base commit of the work: ${base_sha}
+$(storyloop_context_block "$cfg")
+
+Rules for you:
+- Read-only on the repository. Do not edit, create, move, or delete any tracked or untracked source, test, or documentation file. You may run commands that only write to ignored build or cache directories.
+- Do not trust the engineer's summary, comments, or notes. Claims count only when you reproduced them.
+- Do not spend real money. Automated tests must use fakes or fixtures, not live provider calls.
+- $(storyloop_secret_rule)
+
+Procedure:
+1. Read the story. Turn every observable check under "${acc}" into a numbered criterion. Add every constraint the context files impose on this story.
+2. Inspect the change: \`git status\`, \`git diff ${base_sha}\`, and every untracked file.
+EOF
+  python3 - "$cfg" <<'PY'
+import json, sys
+cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+cmds = cfg.get("verifyCommands") or []
+if cmds:
+    print("3. Run these commands and record each exit code:")
+    for c in cmds:
+        print(f"- `{c}`")
+else:
+    print("3. Find the project's test, typecheck, and build commands from its manifest and run the ones relevant to this story.")
+PY
+  cat <<EOF
+4. For each criterion, gather direct evidence: command output or file:line. Mark it pass, fail, or unverifiable. Use unverifiable only when the check needs something this environment lacks (another OS, a physical machine, real credentials). Say what is missing.
+5. Check scope: flag work that belongs to a later story, and flag missing tests for logic the story adds.
+6. Check that any notes or documentation the engineer wrote describe only behavior you saw.
+7. If the work depends on an open decision or gate the story says to stop at, and the engineer guessed its answer, set verdict BLOCKED_ON_GATE and name it in gateId.
+$(storyloop_json_list_bullets "$cfg" qeChecks)
+
+EOF
+  if [ -s "$static_file" ] && [ "$(cat "$static_file")" != "[]" ]; then
+    echo "The runner's deterministic checks already found these. Confirm or refute each, and include them in your report if they hold:"
+    echo '```json'
+    cat "$static_file"
+    echo
+    echo '```'
+  else
+    echo "The runner's deterministic checks found nothing."
+  fi
+  cat <<EOF
+
+Severity: blocker = a criterion fails or the change is unsafe; major = wrong or missing behavior that does not fail a listed criterion; minor = style or polish. Every defect needs file and line when one exists, what you observed, what was expected, and a command or steps that reproduce it.
+
+Verdict is PASS only when no criterion failed, no command that should pass exited non-zero, and no blocker or major defect remains.
+
+Finish your reply with exactly one fenced json block and nothing after it, matching:
+\`\`\`json
+{
+  "storyId": "${story_id}",
+  "verdict": "PASS | FAIL | BLOCKED_ON_GATE",
+  "gateId": "only for BLOCKED_ON_GATE",
+  "criteria": [{ "criterion": "...", "status": "pass | fail | unverifiable", "evidence": "..." }],
+  "checksRun": [{ "command": "...", "exitCode": 0, "summary": "..." }],
+  "defects": [{ "id": "DEF-1", "severity": "blocker | major | minor", "source": "...", "file": "...", "line": 1, "observed": "...", "expected": "...", "repro": "..." }]
+}
+\`\`\`
+EOF
+}
+
+storyloop_qe_reformat_prompt() {
+  local workdir="$1"
+  storyloop_workdir_header "$workdir"
+  echo "Your last reply did not contain a valid report. Reply with only the single fenced json block in the required schema, based on the verification you already did. Do not run anything new."
+}
+
+storyloop_pr_prompt() {
+  local workdir="$1" story_id="$2" story_file="$3" base_sha="$4" branch="$5" pr_skill="${6:-}" defects_file="${7:-}"
+  local qe_passed=1
+  [ -n "$defects_file" ] && [ -s "$defects_file" ] && qe_passed=0
+  storyloop_workdir_header "$workdir"
+  if [ "$qe_passed" = 1 ]; then
+    echo "You raise a GitHub pull request for story ${story_id} after an independent quality engineer passed it."
+  else
+    echo "You raise a GitHub pull request for story ${story_id} after the SWE/QE loop hit its round limit without a QE PASS."
+  fi
+  echo
+  echo "Story file: ${story_file}"
+  if [ -n "$branch" ]; then
+    echo "Head branch: ${branch}"
+  else
+    echo "Head branch: the current checkout's branch."
+  fi
+  echo "Base commit of the work: ${base_sha}"
+  if [ -n "$pr_skill" ]; then
+    echo "Follow the raise-github-pull-request skill at ${pr_skill}/SKILL.md. Use its scripts (gather-pr-context.sh, git-with-token.sh, gh-with-token.sh). They load the GitHub token themselves and do not print it. Do not run gh auth login."
+  else
+    echo "The GitHub token is not in your environment. Use gh with GH_TOKEN loaded from .env or .env.local by a script that does not print it. Do not run gh auth login. Push with upstream set, then create the pull request. Never force-push, never push the default branch, never merge, never skip hooks, never put a token in a URL or log."
+  fi
+  echo
+  if [ "$qe_passed" = 1 ]; then
+    echo "The user invoked the SWE/QE story loop, which opens a pull request on QE PASS. That is the request to push and create the PR."
+  else
+    echo "The user invoked the SWE/QE story loop. QE still has open defects after the last allowed round. Open the pull request anyway with those defects listed. That is the request to push and create the PR."
+  fi
+  echo
+  storyloop_secret_rule
+  echo
+  echo "Rules:"
+  echo "- Do not change product code. You may commit leftover story-status edits that belong on this branch, following the skill's commit rules."
+  echo "- Do not commit .env, credentials, or key files."
+  echo "- If a pull request is already open for this branch, push if needed and return that URL. Do not open a second one."
+  echo "- Title and body must cover every commit since the base branch, not only the latest."
+  echo "- Do not put secrets, tokens, or local absolute paths in the title or body."
+  if [ "$qe_passed" = 1 ]; then
+    echo "- Mention that QE passed story ${story_id}."
+  else
+    echo "- Do NOT mark the story Done and do NOT claim QE passed."
+    echo "- Title must make the incomplete QE result obvious (for example: \"${story_id}: remaining QE defects\")."
+    echo "- The pull request body MUST include a Remaining QE defects section that lists every item below: id, severity, file/line, observed, expected, and repro. Copy them faithfully. Do not omit, merge, or soften them."
+    echo
+    echo "Remaining QE defects (JSON):"
+    echo '```json'
+    cat "$defects_file"
+    echo
+    echo '```'
+  fi
+  cat <<EOF
+
+Finish your reply with exactly one fenced json block and nothing after it, matching:
+\`\`\`json
+{
+  "status": "created | existing | failed",
+  "url": "https://github.com/owner/repo/pull/N",
+  "title": "the pull request title",
+  "error": "only for failed"
+}
+\`\`\`
+EOF
+}
+
+storyloop_pr_reformat_prompt() {
+  local workdir="$1"
+  storyloop_workdir_header "$workdir"
+  echo "Your last reply did not contain a valid report. Reply with only the single fenced json block with status, url (unless failed), and optional title/error. Do not run anything new."
+}

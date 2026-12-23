@@ -1,6 +1,6 @@
 ---
 name: swe-qe-story-loop
-description: Implement a user story with a software-engineer agent, verify it with a fresh quality-engineer agent, send defects back until QE passes, then open a GitHub pull request with a dedicated agent, wait for CI, merge it, and remove the worktree. If QE still fails at the round limit, open the PR anyway, list remaining defects, and do not merge. Use when the user says "implement US-07 with QE", "run the SWE/QE loop", "have a QE agent verify the story", "verify this story's implementation", or wants an engineer agent's work checked, fixed, and raised as a PR automatically.
+description: Implement a user story with a software-engineer agent, verify it with a fresh quality-engineer agent, send defects back until QE passes, then open a GitHub pull request with a dedicated agent, check CI with a dedicated agent, fix CI failures, merge it, and remove the worktree. If QE still fails at the round limit, open the PR anyway, list remaining defects, still check CI, and do not merge. Use when the user says "implement US-07 with QE", "run the SWE/QE loop", "have a QE agent verify the story", "verify this story's implementation", or wants an engineer agent's work checked, fixed, and raised as a PR automatically.
 ---
 
 # SWE / QE Story Loop
@@ -11,6 +11,7 @@ You (this chat) are the orchestrator. Bash scripts do keys, preflight, isolation
 - **QE** is a new Task agent every round. It sees only the repo, the story, and the diff. It is read-only, reproduces every claim, and returns a JSON report.
 - Defects go back to the same SWE agent. The loop ends on PASS, a gate, or the round limit.
 - **PR** is a new Task agent after QE PASS, and also after the round limit if QE still failed. It follows `raise-github-pull-request`. Default model: `gemini-3-flash`. At the round limit, the PR body lists every remaining defect. Do not mark the story Done in that case.
+- **CI** is a new Task agent after the pull request. It is read-only, waits until every check finishes, and returns a JSON report. CI failures go back to the same SWE agent. After a QE PASS, QE runs again on the CI fix before merge.
 
 The story file is the oracle. QE checks its "Done when" list, standing constraints in the configured context files, and the definition of done. Deterministic checks (secrets, forbidden patterns, empty diff) run before each QE round at no token cost.
 
@@ -19,14 +20,16 @@ The story file is the oracle. QE checks its "Done when" list, standing constrain
 1. **Keys** (no tokens). `check-keys.sh` confirms `GH_TOKEN` unless `--no-pr`. It prints presence and source only. Cursor auth is this chat; no `CURSOR_API_KEY` is required. Do not put tokens in Task prompts.
 2. **Preflight** (no tokens). Resolve the story, check status, open gates, "needs no code", and that dependencies are Done. Refuse otherwise.
 3. **Isolate.** Create a git worktree on `story/<id>` beside the repo (`<repo>.worktrees/<id>`). `--in-place` uses the current checkout.
-4. **Implement.** The driver prints `"action":"spin"` for SWE. You start that agent with Task in this chat. SWE implements the story, writes unit tests, and does not finish until those tests pass. Later fixes **resume** that agent id.
+4. **Implement.** The driver prints `"action":"spin"` for SWE. You start that agent with Task in this chat and watch it until it returns. SWE implements the story, writes unit tests, and does not finish until those tests pass. Later fixes **resume** that agent id. If the agent hangs or loops, stop it, resume it with the hang report, and retry.
 5. **Static checks.** Secrets, `.env`/key files, configured forbidden patterns, empty diff.
 6. **QE round.** You start a **new** Task agent. It fills a criterion table and returns one fenced JSON report. The driver fingerprints tracked files and fails the round if QE edited any.
 7. **Fix.** On FAIL, blocker and major defects go back to the same SWE agent.
 8. **Finalize.** On PASS, resume SWE with `finalizeInstructions`. `finalizeChecks` must exit 0. In worktree mode the result is committed on the story branch.
 9. **Pull request.** You start a new Task agent (`gemini-3-flash` unless `--pr-model`). It follows `raise-github-pull-request`. Its scripts load the GitHub token per command and do not print it. Skip with `--no-pr`.
-10. **Merge and clean up** (no tokens, QE PASS only). The driver waits until every CI check passes and GitHub reports the branch mergeable, merges the pull request (squash unless `--merge-method`), then removes the worktree and the local story branch. Skip with `--no-merge`.
-11. **Round limit.** If QE still fails at `--max-rounds`, skip finalize (do not mark Done), commit the work, and start the PR agent with remaining defects in the prompt. That agent must list every defect in the PR body. This PR is never merged.
+10. **CI check.** You start a new Task agent (`cursor-grok-4.6-high` unless `--ci-model`). It waits until every pull request check finishes, or until `--merge-timeout`. PASS requires at least one check and every check pass or skipped. The driver fingerprints tracked files and fails the round if CI edited any.
+11. **CI fix.** On FAIL, the driver turns each failed check into a blocker defect and resumes the same SWE agent. SWE does not commit or push. The driver commits, the PR agent pushes, and CI is checked again. After a QE PASS, QE verifies the new commit before merge. CI fix rounds are capped by `--max-rounds`.
+12. **Merge and clean up** (no tokens, QE PASS and CI PASS only). The driver confirms every CI check still passes and GitHub reports the branch mergeable, merges the pull request (squash unless `--merge-method`), then removes the worktree and the local story branch. Skip with `--no-merge`.
+13. **Round limit.** If QE still fails at `--max-rounds`, skip finalize (do not mark Done), commit the work, and start the PR agent with remaining defects in the prompt. That agent must list every defect in the PR body. CI is still checked and fixed. This PR is never merged.
 
 State and QE reports live in `<repo>/.story-loop/runs/<id>/` (added to `.git/info/exclude`, never committed).
 
@@ -45,19 +48,25 @@ Python 3 is required (JSON only). There is no Node or npm step. Opening a PR nee
 - `<story-file-or-id>` - path to the story markdown, or an id like `US-07` when `storiesDir` is set in the config
 
 **Options:**
-- `--dry-run` - preflight and print SWE, QE, and PR prompts; starts no agents
-- `--max-rounds <n>` - QE rounds before publishing with remaining defects (default 3)
-- `--model <id>`, `--swe-model <id>`, `--qe-model <id>`, `--pr-model <id>` - engineer defaults to `grok-4.7-high`, quality engineer to `cursor-grok-4.6-high`, PR agent to `gemini-3-flash`. `--model` or `$STORY_LOOP_MODEL` sets SWE and QE only. These flags and variables override `model` in the agents YAML. The id must be one the Task tool accepts
+- `--dry-run` - preflight and print SWE, QE, PR, and CI prompts; starts no agents
+- `--max-rounds <n>` - QE rounds before publishing with remaining defects, and CI fix rounds after a PR (default 3)
+- `--model <id>`, `--swe-model <id>`, `--qe-model <id>`, `--pr-model <id>`, `--ci-model <id>` - engineer defaults to `grok-4.7-high`, quality engineer to `cursor-grok-4.6-high`, PR agent to `gemini-3-flash`, CI agent to `cursor-grok-4.6-high`. `--model` or `$STORY_LOOP_MODEL` sets SWE and QE only. These flags and variables override `model` in the agents YAML. The id must be one the Task tool accepts
 - `--qe-only` - skip implementation; verify existing work
 - `--resume` - continue an interrupted, gated, or exhausted run
 - `--in-place`, `--allow-dirty`, `--base <sha>`, `--no-commit`, `--no-pr`
-- `--no-merge` - stop after the pull request is opened
+- `--no-merge` - stop after CI is green; do not merge or clean up
 - `--merge-method squash|merge|rebase` - default `squash`
 - `--merge-timeout <seconds>` - longest wait for CI and mergeability (default 1800)
+- `--watch-interval <seconds>` - how often to inspect a running Task agent (default 60)
+- `--stall-timeout <seconds>` - no-progress wait before a hang is stopped (default 180)
+- `--command-timeout <seconds>` - longest a workdir command may run without progress (default 600)
+- `--max-hang-retries <n>` - hang recoveries per spin before the loop stops (default 2)
+- `--no-watch` - start Task agents in the foreground and skip hang checks
 - `--allow-no-checks` - merge when the pull request reports no CI checks. Only when the user says the repository has no CI
 - `--config <path>` - default `<repo>/.story-loop.json`
 - `--agents <path>` - per-agent YAML, default `<repo>/.story-loop.agents.yaml`
 - `--agent-reply <file>` / `--agent-id <id>` - you pass these after each Task agent returns
+- `--agent-hung <file>` / `--agent-id <id>` - you pass these after stopping a hung Task agent
 
 ## Check keys before you start
 
@@ -79,28 +88,41 @@ When `action` is `spin`, start a Task subagent **in this session**:
 
 - `subagent_type`: `generalPurpose`
 - `environment`: `local` (never cloud)
-- `run_in_background`: `false`
+- `run_in_background`: `true` when JSON `watch` is true; otherwise `false`
 - `model`: the JSON `model`
-- `resume`: the JSON `resume` string when it is not null (SWE fixes/finalize, QE/PR reformat). Omit it for a new QE round and for the PR agent
+- `resume`: the JSON `resume` string when it is not null (SWE fixes/finalize/CI fix, QE/PR/CI reformat, hang recovery). Omit it for a new QE round, the PR agent, and a new CI round
 - `prompt`: the **full** contents of `promptFile` (Read the file; do not paraphrase)
 - `description`: the JSON `label`
 
-The prompt names the mandatory `workdir`. The subagent must run every file, git, and test command there. Do not edit the worktree yourself while the loop runs.
+The prompt names the mandatory `workdir`. The subagent must run every file, git, and test command there. Do not implement the story yourself while the loop runs.
 
-After Task returns:
+When `watch` is true, stay in this turn and inspect the running agent every `watchInterval` seconds. Do not end the turn while that Task is still running.
 
-1. Write the full reply text to `<runDir>/last-reply.txt`.
-2. Capture the Task agent id.
-3. Re-run the driver with the same story argument and flags, plus `--agent-reply <runDir>/last-reply.txt --agent-id <id>`.
-4. Repeat until `action` is `done` or `stop`.
+1. Record the Task agent id, the start time, and the background output path.
+2. Wait `watchInterval` seconds, then run:
+   ```bash
+   bash <watchScript> --workdir <workdir> --run-dir <runDir> --role <role> --agent-id <id> --started-at <epoch> --stall-timeout <stallTimeout> --command-timeout <commandTimeout> --ci-timeout <ciTimeout> [--terminals-dir <cursor-terminals-dir>]
+   ```
+   Pass `--reset` on the first check of a spin. Read the JSON `decision`.
+3. `wait`: the agent is progressing, or CI is still polling checks. Check again.
+4. `inspect`: read the watch JSON, the subagent transcript tail, running terminals, and workdir processes. If the current command is a long but healthy job (tests still printing, CI still polling, files still changing), keep waiting. If it is hung, looping, waiting on stdin, or retrying the same command with no fix, treat it as `stop`.
+5. `stop`: interrupt that Task (`resume` the agent id, `interrupt`: true, prompt: stop the hung command and wait). Run `bash <stopScript> --workdir <workdir> --run-dir <runDir> [--terminals-dir ...]`. Write the watch JSON to `<runDir>/hang-report.json`. Re-run the driver with the same story argument and flags, plus `--agent-hung <runDir>/hang-report.json --agent-id <id>`. Then start the recovery spin from the new stdout JSON. The same agent is resumed with a hang-recovery prompt: fix the cause, then retry the original task.
+6. When the Task finishes, write the full reply text to `<runDir>/last-reply.txt` and re-run the driver with `--agent-reply <runDir>/last-reply.txt --agent-id <id>`.
+7. Repeat until `action` is `done` or `stop`.
+
+CI waiting on GitHub checks is expected until `--merge-timeout`. Do not stop a CI agent only because `gh pr checks` is still running. Stop it when the CI agent itself is idle, looping, or past that timeout with no progress.
+
+If hang recoveries for one spin exceed `maxHangRetries`, the driver stops. Report the hang report and `--resume` options.
+
+When `watch` is false, wait for the Task to return, then follow step 6.
 
 Do not run `cursor-agent`, `spin-agent.sh`, or any Node/tsx runner.
 
-## The merge step
+## The CI and merge steps
 
-The driver call that processes the PR agent's reply also waits for CI and merges, so it can run for up to `--merge-timeout`. Run it in the background and wait for it to finish; do not start a second one. Pass the same merge options on every driver call.
+The CI Task agent waits for pull request checks, so that Task can run for up to `--merge-timeout`. After CI PASS and QE PASS, the driver call that merges can also run for up to `--merge-timeout`. Run a long driver call in the background and wait for it to finish; do not start a second one. Pass the same merge options on every driver call.
 
-It exits 5 without merging when CI fails or is cancelled, the branch conflicts or is behind a base that requires it up to date, no checks are reported, or the wait times out (for example, a required review is missing). Report the reason and stop. Do not merge by hand, force, or bypass protection. After the cause is fixed, `--resume` waits again. If new commits landed on the story branch, `--resume` runs another QE round before merging.
+CI FAIL goes back to SWE. The loop exits 5 without merging when CI is still failing after `--max-rounds` CI fixes, the branch conflicts or is behind a base that requires it up to date, no checks are reported at merge, or the wait times out (for example, a required review is missing). Report the reason and stop. Do not merge by hand, force, or bypass protection. After the cause is fixed, `--resume` checks CI again. If new commits landed on the story branch after QE passed, `--resume` runs another QE round before merging.
 
 Cleanup never discards local work: a worktree with changes, or a branch with unmerged commits, is kept and reported. The remote branch is left to the repository's GitHub settings. The base branch in the main checkout is not pulled.
 
@@ -121,7 +143,7 @@ Install `raise-github-pull-request` next to this skill so the PR agent can use i
 
 ## Configure each agent
 
-To set the model, persona, or extra instructions per agent, copy [examples/story-loop.agents.yaml](examples/story-loop.agents.yaml) to `<repo>/.story-loop.agents.yaml`. Roles are `swe`, `qe`, and `pr`; every field is optional.
+To set the model, persona, or extra instructions per agent, copy [examples/story-loop.agents.yaml](examples/story-loop.agents.yaml) to `<repo>/.story-loop.agents.yaml`. Roles are `swe`, `qe`, `pr`, and `ci`; every field is optional.
 
 ```yaml
 agents:
@@ -140,12 +162,12 @@ Progress streams to stderr. Stdout is one JSON object. Exit codes:
 
 | Code | Meaning |
 | --- | --- |
-| 0 | Next spin, QE passed (PR merged unless `--no-pr` or `--no-merge`), or round-limit PR opened (`qePassed` is false) |
+| 0 | Next spin, QE passed and CI passed (PR merged unless `--no-pr` or `--no-merge`), or round-limit PR opened (`qePassed` is false) |
 | 1 | Startup or config error |
-| 2 | Run failed mid-flight, QE edited files, or PR failed |
+| 2 | Run failed mid-flight, QE or CI edited files, or PR failed |
 | 3 | QE blocked on a gate (open decision) |
 | 4 | Preflight refused the story |
-| 5 | QE passed and the PR is open, but it was not merged |
+| 5 | The PR is open, but CI is still failing or the PR was not merged |
 
 ```text
 [Keys] GH_TOKEN ok (environment)
@@ -159,6 +181,8 @@ Progress streams to stderr. Stdout is one JSON object. Exit codes:
 [runner] US-07 still failing after 3 QE round(s); opening a PR that lists remaining defects
 [PR:raise] model=gemini-3-flash
 [PR] status=created url=https://github.com/org/repo/pull/12
+[CI:round-1] model=cursor-grok-4.6-high
+[CI:round-1] verdict=PASS
 [DONE] US-07 did not pass QE after 3 round(s); published with remaining defects
   pull request: https://github.com/org/repo/pull/12
 ```
@@ -170,18 +194,20 @@ When the driver ends, report:
 1. The exit code and `qePassed`. If `qePassed` is false, say QE did not pass and list remaining defects from the JSON or `.story-loop/runs/<id>/qe-round-N.json`. Never describe those as passed.
 2. Round count and, per round, the QE verdict and blocking defects.
 3. Any `unverifiable` criteria with the reason.
-4. Whether it was merged and the worktree removed (`merged`, `merge.json`). The pull request URL (from `[PR]` or `.story-loop/runs/<id>/pr.json`). If `--no-pr`, say where the work is: branch `story/<id>` and the worktree path, with `git diff <base>..story/<id>` to review.
-5. For exit 3, the gate id and what the user must decide. For exit 2, whether QE tampered or the PR failed, and the options: raise `--max-rounds` and `--resume`, fix by hand then `--qe-only`, `--resume` to retry the PR, or stop.
+4. Whether CI passed, and any remaining CI failures from `.story-loop/runs/<id>/ci-round-N.json`. Whether it was merged and the worktree removed (`merged`, `merge.json`). The pull request URL (from `[PR]` or `.story-loop/runs/<id>/pr.json`). If `--no-pr`, say where the work is: branch `story/<id>` and the worktree path, with `git diff <base>..story/<id>` to review.
+5. For exit 3, the gate id and what the user must decide. For exit 2, whether QE or CI tampered, the PR failed, or a Task agent stayed hung after the hang retries, and the options: raise `--max-rounds` and `--resume`, fix by hand then `--qe-only`, `--resume` to retry the PR or CI check, or stop. If a hang stopped the run, name the last command and the hang report under `.story-loop/runs/<id>/`.
 
-Link each subagent as `[SWE](id)`, `[QE](id)`, `[PR](id)` using the Task agent ids. Do not merge or delete the worktree yourself; only the driver does that. The PR agent pushes the story branch; do not push a second time yourself.
+Link each subagent as `[SWE](id)`, `[QE](id)`, `[PR](id)`, `[CI](id)` using the Task agent ids. Do not merge or delete the worktree yourself; only the driver does that. The PR agent pushes the story branch; do not push a second time yourself.
 
 ## Rules for the agent running this skill
 
-- Do not edit files in the worktree while the loop runs. The driver and the SWE own it.
+- Do not edit files in the worktree while the loop runs. The driver and the SWE own it. You may inspect processes, transcripts, and command output, and you may stop a hung workdir process.
+- While a watched Task is running, check it every `watchInterval` seconds. If it is hung or looping, stop it, recover through the driver, and retry. Do not wait forever on a silent command.
 - Do not mark the story Done yourself. Only a QE PASS leads to the finalize step. A round-limit PR must not set status Done.
 - Do not paraphrase a QE failure away. Show the defects as reported.
 - If preflight refuses the story, report the reasons. Do not use `--in-place` or edit the story to get around a gate.
 - Do not open the pull request yourself. Start the PR Task agent when the driver asks. Use `--no-pr` only when the user asked not to publish.
+- Do not check or fix CI yourself. Start the CI Task agent when the driver asks. CI failures go back to SWE through the driver.
 - Run `check-keys.sh` before the loop. If it reports `GH_TOKEN` present, do not ask the user about it. If it reports missing, name the variable and stop. Never print, repeat, or request a key value.
 
 ## Troubleshooting
@@ -192,5 +218,11 @@ Link each subagent as `[SWE](id)`, `[QE](id)`, `[PR](id)` using the Task agent i
 - **`QE round N changed tracked files`**: QE broke its read-only rule. Inspect `git diff`, undo, and `--resume`.
 - **`QE gave no valid report`**: the raw reply is saved as `qe-round-N.raw.txt`.
 - **`PR agent gave no valid report`**: the raw reply is saved as `pr.raw.txt`.
+- **`CI agent gave no valid report`**: the raw reply is saved as `ci-round-N.raw.txt`.
+- **`CI round N changed tracked files`**: the CI agent broke its read-only rule. Inspect `git diff`, undo, and `--resume`.
+- **`CI still failing after N fix round(s)`**: raise `--max-rounds` and `--resume`, or fix the branch by hand and `--resume`.
 - **Tests inside the worktree fail on missing modules**: the worktree has no `node_modules`. The SWE installs dependencies as part of its work; if QE reports missing tooling, add the install command to `verifyCommands`.
 - **Unit tests fail after SWE implements or fixes**: resume the same SWE agent and have it fix the failures. SWE must not finish while a unit test that should pass is failing.
+- **A Task agent runs with no progress**: follow the watch loop. Inspect the last command and output, stop the hung process, pass `--agent-hung`, and resume that agent to fix and retry. If the driver stops after `maxHangRetries`, inspect `hang-N.json` and `--resume`.
+- **A live npm or node command sits on a warning and never exits**: treat it as hung once `stallTimeout` or `commandTimeout` is reached with no new output. Stop it, fix the request or the wait, then retry.
+- **Pull request CI fails after the PR is opened**: the CI agent reports the failing checks. The same SWE agent fixes them. Do not mark the run passed while CI is red.

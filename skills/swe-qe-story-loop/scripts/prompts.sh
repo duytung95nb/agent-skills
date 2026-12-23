@@ -1,5 +1,5 @@
 #!/bin/bash
-# Prompt builders for SWE, QE, and PR. Source after lib.sh.
+# Prompt builders for SWE, QE, PR, and CI. Source after lib.sh.
 # Writes a prompt to stdout. Defects JSON is concatenated from a file, never interpolated.
 
 storyloop_bullets() {
@@ -17,6 +17,16 @@ storyloop_secret_rule() {
   echo "Do not read, print, copy, or search for API keys, tokens, environment dumps, or .env files. Those values are not part of this task."
 }
 
+storyloop_runtime_rules() {
+  cat <<'EOF'
+Runtime rules:
+- Bound every command. Do not start a watcher, a server, or a command that waits for stdin unless the story requires it. Stop servers before you finish.
+- Put a timeout on long commands. If a command produces no new output for several minutes, inspect the process, stop it, diagnose the cause, fix it, and retry.
+- Do not retry the same failing or hung command in a loop without changing the code or the command.
+- If a live or network call hangs, stop it, record the error, fix the request or the wait, and run it again.
+EOF
+}
+
 storyloop_workdir_header() {
   cat <<EOF
 You are a subagent in the user's current Cursor chat session.
@@ -27,10 +37,12 @@ $1
 All file, git, test, and shell commands must run in that directory. Do not edit any other checkout.
 
 EOF
+  storyloop_runtime_rules
+  echo
 }
 
 storyloop_agent_block() {
-  # $1 config JSON, $2 role (swe, qe, pr). Prints nothing when the role has no settings.
+  # $1 config JSON, $2 role (swe, qe, pr, ci). Prints nothing when the role has no settings.
   python3 "$(dirname "${BASH_SOURCE[0]}")/agents.py" block "$1" "$2"
 }
 
@@ -143,6 +155,27 @@ EOF
 \`\`\`
 
 Fix every blocker and major defect at its root cause. Do not special-case the check that failed. Re-run the repro command for each defect and the unit tests. Do not finish until the unit tests pass. If you believe a defect is wrong, do not argue in prose only: show the command output that proves it. Do not mark the story Done. Report what you changed and the commands you ran, including the unit test command, its exit code, and whether it passed. $(storyloop_secret_rule)
+$(storyloop_swe_unit_test_block "$cfg")
+EOF
+}
+
+storyloop_swe_ci_fix_prompt() {
+  local workdir="$1" story_id="$2" story_file="$3" round="$4" defects_file="$5" cfg="$6" pr_url="$7"
+  storyloop_workdir_header "$workdir"
+  storyloop_agent_block "$cfg" swe
+  cat <<EOF
+Pull request CI failed for story ${story_id} (${story_file}) after CI check round ${round}.
+Pull request: ${pr_url}
+
+CI failures (JSON):
+\`\`\`json
+EOF
+  cat "$defects_file"
+  cat <<EOF
+
+\`\`\`
+
+Fix every CI failure at its root cause. Do not special-case the check that failed. Re-run the local unit tests and do not finish until they pass. If you believe a failure is unrelated to this story, still fix it when this branch introduced or exposed it; if it is a pre-existing failure on the base branch, show the command output that proves that and fix it only when the pull request cannot go green otherwise. Do not mark the story Done. Do not commit and do not push. Report what you changed and the commands you ran, including the unit test command, its exit code, and whether it passed. $(storyloop_secret_rule)
 $(storyloop_swe_unit_test_block "$cfg")
 EOF
 }
@@ -311,4 +344,91 @@ storyloop_pr_reformat_prompt() {
   local workdir="$1"
   storyloop_workdir_header "$workdir"
   echo "Your last reply did not contain a valid report. Reply with only the single fenced json block with status, url (unless failed), and optional title/error. Do not run anything new."
+}
+
+storyloop_ci_prompt() {
+  local workdir="$1" story_id="$2" story_file="$3" pr_url="$4" branch="$5" timeout="$6" cfg="$7" round="$8" pr_skill="${9:-}"
+  local head_branch="${branch:-the current checkout branch}"
+  storyloop_workdir_header "$workdir"
+  storyloop_agent_block "$cfg" ci
+  cat <<EOF
+You check GitHub pull request CI for story ${story_id}. This is CI check round ${round}. You did not write this code.
+
+Story file: ${story_file}
+Pull request: ${pr_url}
+Head branch: ${head_branch}
+Wait timeout: ${timeout} seconds
+
+EOF
+  if [ -n "$pr_skill" ]; then
+    echo "Use the token scripts from the raise-github-pull-request skill at ${pr_skill}. They load GH_TOKEN themselves and do not print it. Prefer \`bash ${pr_skill}/scripts/gh-with-token.sh\` for every gh command. Do not run gh auth login."
+  else
+    echo "The GitHub token is not in your environment. Use gh with GH_TOKEN loaded from .env or .env.local by a script that does not print it. Do not run gh auth login."
+  fi
+  cat <<EOF
+
+Rules for you:
+- Read-only on the repository. Do not edit, create, move, or delete any tracked or untracked source, test, or documentation file. Do not commit, push, merge, or close the pull request.
+- Wait until every CI check on the pull request has finished, or until the timeout. Poll with \`gh pr checks\` and \`gh pr view --json statusCheckRollup,headRefOid,url\`. Sleep between polls. Do not treat a still-running check as a pass.
+- $(storyloop_secret_rule)
+
+Procedure:
+1. Confirm the pull request URL and head branch.
+2. Wait for CI. Record every check name, its latest status, and its URL.
+3. A check passes only when its latest conclusion is success, neutral, or skipped. Failure, cancelled, timed out, or action required is a fail.
+4. For every failed check, fetch the failed log (\`gh run view --log-failed\` or the check URL) and quote the failing assertion or error. Name the likely cause.
+5. Verdict is PASS only when at least one check exists and every check is pass or skipped. If any check failed, or checks never appeared before the timeout, verdict is FAIL.
+
+Finish your reply with exactly one fenced json block and nothing after it, matching:
+\`\`\`json
+{
+  "storyId": "${story_id}",
+  "verdict": "PASS | FAIL",
+  "prUrl": "${pr_url}",
+  "checks": [{ "name": "...", "status": "pass | fail | pending | skipped", "url": "..." }],
+  "failures": [{ "name": "...", "conclusion": "...", "logExcerpt": "...", "likelyCause": "...", "file": "optional", "line": 1 }]
+}
+\`\`\`
+EOF
+}
+
+storyloop_ci_reformat_prompt() {
+  local workdir="$1"
+  storyloop_workdir_header "$workdir"
+  echo "Your last reply did not contain a valid report. Reply with only the single fenced json block in the required CI schema, based on the checks you already inspected. Do not run anything new."
+}
+
+storyloop_hang_recover_prompt() {
+  local workdir="$1" role="$2" hang_file="$3" original_prompt="$4"
+  storyloop_workdir_header "$workdir"
+  cat <<EOF
+Your previous run on this step was stopped because it appeared stuck or looping.
+
+Hang report:
+\`\`\`json
+EOF
+  cat "$hang_file"
+  cat <<EOF
+
+\`\`\`
+
+The hung process was stopped. Diagnose the cause from the report, the working tree, and any leftover command output. Fix the code, the command, or the wait strategy. Then retry the original task below. Do not repeat the same unbounded command. Do not finish while the original task is still incomplete.
+EOF
+  case "$role" in
+    QE|CI)
+      echo "Stay read-only on the repository. You may re-run verification or CI commands with a timeout. Do not edit source, tests, or documentation."
+      ;;
+    PR)
+      echo "Do not change product code. Finish the pull request step after the hang is cleared."
+      ;;
+    *)
+      echo "You may edit the working tree to fix the hang, then finish the original engineer task."
+      ;;
+  esac
+  echo
+  storyloop_secret_rule
+  echo
+  echo "Original task:"
+  echo
+  cat "$original_prompt"
 }

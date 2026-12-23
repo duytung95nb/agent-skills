@@ -165,6 +165,7 @@ ALLOWED = {
     "storiesDir", "storyIdPattern", "context", "sections", "preflight",
     "verifyCommands", "qeChecks", "sweConstraints", "finalizeInstructions",
     "finalizeChecks", "forbiddenContent", "secretScan", "scrubEnv", "maxRounds",
+    "watchInterval", "stallTimeout", "commandTimeout", "maxHangRetries",
 }
 ALLOWED_SECTIONS = {"acceptance", "prompt", "plan"}
 ALLOWED_PREFLIGHT = {
@@ -240,6 +241,15 @@ def parse_config(raw):
     max_rounds = raw.get("maxRounds", 3)
     if not isinstance(max_rounds, int) or isinstance(max_rounds, bool) or max_rounds < 1:
         die("maxRounds must be a positive integer")
+    def positive_int(name, default):
+        value = raw.get(name, default)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+            die(f"{name} must be a positive integer")
+        return value
+    watch_interval = positive_int("watchInterval", 60)
+    stall_timeout = positive_int("stallTimeout", 180)
+    command_timeout = positive_int("commandTimeout", 600)
+    max_hang_retries = positive_int("maxHangRetries", 2)
     secret_scan = raw.get("secretScan", True)
     if not isinstance(secret_scan, bool):
         die("secretScan must be a boolean")
@@ -262,6 +272,10 @@ def parse_config(raw):
         "secretScan": secret_scan,
         "scrubEnv": list(raw.get("scrubEnv") or ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]),
         "maxRounds": max_rounds,
+        "watchInterval": watch_interval,
+        "stallTimeout": stall_timeout,
+        "commandTimeout": command_timeout,
+        "maxHangRetries": max_hang_retries,
     }
 
 
@@ -541,6 +555,57 @@ def parse_pr(obj):
     return obj
 
 
+def parse_ci(obj):
+    if not isinstance(obj, dict):
+        raise ValueError("report is not an object")
+    for key in ("storyId", "verdict", "prUrl", "checks", "failures"):
+        if key not in obj:
+            raise ValueError(f"missing {key}")
+    if obj["verdict"] not in ("PASS", "FAIL"):
+        raise ValueError("invalid CI verdict")
+    if not obj.get("prUrl"):
+        raise ValueError("prUrl is required")
+    checks = obj["checks"]
+    failures = obj["failures"]
+    if not isinstance(checks, list) or not isinstance(failures, list):
+        raise ValueError("checks and failures must be arrays")
+    for c in checks:
+        if "name" not in c or "status" not in c:
+            raise ValueError("check needs name and status")
+        if c["status"] not in ("pass", "fail", "pending", "skipped"):
+            raise ValueError("invalid check status")
+    for f in failures:
+        for req in ("name", "conclusion", "logExcerpt", "likelyCause"):
+            if req not in f:
+                raise ValueError(f"failure missing {req}")
+    if obj["verdict"] == "PASS":
+        if failures:
+            raise ValueError("PASS cannot include failures")
+        if any(c.get("status") in ("fail", "pending") for c in checks):
+            raise ValueError("PASS requires every check to be pass or skipped")
+        if not checks:
+            raise ValueError("PASS requires at least one check")
+    if obj["verdict"] == "FAIL" and not failures:
+        raise ValueError("FAIL requires at least one failure")
+    return obj
+
+
+def ci_failures_as_defects(report):
+    defects = []
+    for i, failure in enumerate(report.get("failures") or [], start=1):
+        defects.append({
+            "id": f"CI-{i}",
+            "severity": "blocker",
+            "source": "CI",
+            "file": failure.get("file") or "",
+            "line": failure.get("line") or 0,
+            "observed": f'{failure.get("name")}: {failure.get("conclusion")}. {failure.get("logExcerpt")}',
+            "expected": "every pull request CI check passes",
+            "repro": failure.get("likelyCause") or failure.get("name"),
+        })
+    return defects
+
+
 def is_effective_pass(report):
     if report.get("verdict") != "PASS":
         return False
@@ -567,6 +632,15 @@ def cmd_parse_pr(path):
     except (ValueError, json.JSONDecodeError) as e:
         die(str(e))
     dump(report)
+
+
+def cmd_parse_ci(path):
+    text = Path(path).read_text(encoding="utf-8")
+    try:
+        report = parse_ci(extract_json(text))
+    except (ValueError, json.JSONDecodeError) as e:
+        die(str(e))
+    dump({"report": report, "defects": ci_failures_as_defects(report)})
 
 
 def cmd_get(path, dotted):
@@ -615,6 +689,7 @@ COMMANDS = {
     "static_checks": lambda: cmd_static_checks(sys.argv[2], sys.argv[3], sys.argv[4]),
     "parse_qe": lambda: cmd_parse_qe(sys.argv[2]),
     "parse_pr": lambda: cmd_parse_pr(sys.argv[2]),
+    "parse_ci": lambda: cmd_parse_ci(sys.argv[2]),
     "get": lambda: cmd_get(sys.argv[2], sys.argv[3]),
     "merge_state": lambda: cmd_merge_state(sys.argv[2], sys.argv[3]),
     "merge_state_file": lambda: cmd_merge_state_file(sys.argv[2], sys.argv[3]),

@@ -159,7 +159,7 @@ React composition patterns that scale. Helps avoid boolean prop proliferation th
 
 ### swe-qe-story-loop
 
-Implement a user story with a software-engineer agent, verify it with a fresh quality-engineer agent, loop defects back until QE passes, then open a GitHub pull request with a dedicated agent (`gemini-3-flash`), wait for CI, and merge it. If QE still fails at the round limit, the PR is opened anyway with remaining defects listed. Bash driver; the parent Cursor chat starts each agent with the Task tool.
+Implement a user story with a software-engineer agent, verify it with a fresh quality-engineer agent, loop defects back until QE passes, then open a GitHub pull request with a dedicated agent (`gemini-3-flash`), check CI with a dedicated agent, fix CI failures, and merge it. If QE still fails at the round limit, the PR is opened anyway with remaining defects listed, CI is still checked, and the PR is not merged. Bash driver; the parent Cursor chat starts each agent with the Task tool.
 
 **Use when:**
 
@@ -175,9 +175,11 @@ Implement a user story with a software-engineer agent, verify it with a fresh qu
 - Deterministic static checks for secrets and project-specific forbidden patterns
 - Same SWE session fixes defects; resumable after Ctrl-C, a gate, or the round limit
 - SWE writes unit tests and does not finish implementation or a fix until those tests pass
+- Running Task agents are checked on an interval; a hung or looping command is stopped, the same agent fixes the cause, and the step is retried
 - After QE PASS, a new PR agent pushes the story branch and opens a GitHub pull request (`--no-pr` to skip)
 - After the round limit without a pass, skip Done status and open a PR that lists remaining defects
-- After QE PASS, waits for CI and a conflict-free branch, merges the PR, and removes the worktree (`--no-merge` to stop at the PR)
+- After the PR, a new CI agent waits until every check finishes; CI failures go back to SWE, then the PR is updated and CI is checked again
+- After QE PASS and CI PASS, confirms CI and a conflict-free branch, merges the PR, and removes the worktree (`--no-merge` to stop after CI is green)
 - Repo rules live in `.story-loop.json` (example included for a docs-driven Electron project)
 - Each agent's model, persona, and instructions can be set in `.story-loop.agents.yaml`
 

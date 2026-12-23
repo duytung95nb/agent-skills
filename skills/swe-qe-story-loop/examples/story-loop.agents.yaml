@@ -26,3 +26,9 @@ agents:
   pr:
     model: gemini-3-flash
     persona: You write short pull request descriptions for busy reviewers.
+
+  ci:
+    model: cursor-grok-4.6-high
+    persona: You wait for every pull request check, then report the real CI result.
+    instructions:
+      - Quote the failing assertion from the CI log, not a guess.

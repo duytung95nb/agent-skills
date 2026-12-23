@@ -67,6 +67,27 @@ storyloop_section_names() {
   storyloop_json_get "$1" "sections.$2"
 }
 
+storyloop_swe_unit_test_block() {
+  local cfg="$1"
+  cat <<'EOF'
+- After implementation, run the project's unit tests and do not finish until they pass.
+- Find the unit test command from the project (package.json scripts, pyproject.toml, Cargo.toml, go.mod, Makefile, or the test files already in the repo).
+- Run that command in the working directory. If dependencies are missing, install them first.
+- If any unit test fails, fix the failure and run the tests again.
+- Do not finish this step while a unit test that should pass is failing.
+- In your report, include the exact unit test command, its exit code, and a short summary of the result. Report only behavior the tests show.
+EOF
+  python3 - "$cfg" <<'PY'
+import json, sys
+cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+cmds = cfg.get("verifyCommands") or []
+if not cmds:
+    sys.exit(0)
+for c in cmds:
+    print(f"- Run this configured verify command and do not finish until it exits 0: `{c}`")
+PY
+}
+
 storyloop_swe_implement_prompt() {
   local workdir="$1" story_id="$2" story_file="$3" cfg="$4"
   local acc prompt plan
@@ -85,13 +106,14 @@ Implement the story.
 - Follow the story's "${prompt}" and "${plan}" sections. Satisfy every "${acc}" check.
 - Stay inside this story's scope. Leave anything that belongs to another story alone.
 - If the story names an open decision, gate, or external dependency, stop and say so. Do not invent its answer in code.
-- Write automated tests for the logic you add and run them. Report only behavior the tests show.
+- Write unit tests for the logic you add.
+$(storyloop_swe_unit_test_block "$cfg")
 $(storyloop_json_list_bullets "$cfg" sweConstraints)
 - Do NOT mark the story Done and do NOT edit status tracking. An independent quality engineer verifies your work first.
 - Do not commit. Leave changes in the working tree.
 - $(storyloop_secret_rule)
 
-When finished, list what you changed and the exact commands you ran with their results.
+When finished, list what you changed and the exact commands you ran with their results, including the unit test command and whether it passed.
 EOF
 }
 
@@ -100,7 +122,8 @@ storyloop_swe_continue_prompt() {
   storyloop_workdir_header "$workdir"
   storyloop_agent_block "$cfg" swe
   cat <<EOF
-Your previous session on story ${story_id} (${story_file}) was interrupted. Check the working tree against the story, finish the implementation, run the tests, and report as before. Do not mark the story Done. $(storyloop_secret_rule)
+Your previous session on story ${story_id} (${story_file}) was interrupted. Check the working tree against the story, finish the implementation, then run the unit tests and do not finish until they pass. Report as before, including the unit test command, its exit code, and whether it passed. Do not mark the story Done. $(storyloop_secret_rule)
+$(storyloop_swe_unit_test_block "$cfg")
 EOF
 }
 
@@ -119,7 +142,8 @@ EOF
 
 \`\`\`
 
-Fix every blocker and major defect at its root cause. Do not special-case the check that failed. Re-run the repro command for each defect and the full test suite. If you believe a defect is wrong, do not argue in prose only: show the command output that proves it. Do not mark the story Done. Report what you changed and the commands you ran. $(storyloop_secret_rule)
+Fix every blocker and major defect at its root cause. Do not special-case the check that failed. Re-run the repro command for each defect and the unit tests. Do not finish until the unit tests pass. If you believe a defect is wrong, do not argue in prose only: show the command output that proves it. Do not mark the story Done. Report what you changed and the commands you ran, including the unit test command, its exit code, and whether it passed. $(storyloop_secret_rule)
+$(storyloop_swe_unit_test_block "$cfg")
 EOF
 }
 

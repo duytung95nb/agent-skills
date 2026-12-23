@@ -25,7 +25,7 @@ All fields are optional. Unknown fields are rejected.
 | `preflight.dependsOnField` + `indexFile` | none | Each dependency id must have a Done row in the index table |
 | `verifyCommands` | `[]` | Commands QE must run and report exit codes for. Empty means QE finds them |
 | `qeChecks` | `[]` | Extra checks QE performs, one sentence each |
-| `sweConstraints` | `[]` | Extra rules for the engineer |
+| `sweConstraints` | `[]` | Extra rules for the engineer. The built-in prompt already requires unit tests to pass after implementation |
 | `finalizeInstructions` | set status Done | What SWE does after PASS. `{{storyFile}}`, `{{storyId}}` are replaced. Not run at the round limit |
 | `finalizeChecks` | `[]` | Shell commands that must exit 0 after finalize. Not run at the round limit |
 | `forbiddenContent` | `[]` | `{id, pattern, message, pathPattern?, excludePathPattern?}` regex rules over changed files, line by line |
@@ -154,6 +154,7 @@ The parent chat starts that agent with the Task tool, then re-runs the driver wi
 ## Design choices
 
 - **Cold QE, warm SWE, cold PR.** QE has no memory, so it checks what is on disk. SWE is resumed so fixes build on the original chat. The PR agent is a new chat so it cannot rewrite the verified (or exhausted) code under the guise of publishing.
+- **SWE owns passing unit tests.** After implement, continue, and fix, SWE runs the project's unit tests and does not finish until they pass. QE still re-runs the tests independently.
 - **PR after PASS or after the round limit.** Finalize and Done status run only on PASS. At `--max-rounds` with remaining defects, skip finalize, commit the work, and open a PR that lists every remaining defect. `--no-pr` skips publishing. `--model` does not change the PR agent; that stays `gemini-3-flash` unless `--pr-model` or `$STORY_LOOP_PR_MODEL` is set.
 - **Report in the reply, not a file.** QE needs no write permission, which keeps its read-only rule enforceable. The driver writes the files.
 - **Tamper check on tracked files only.** Test runs often create untracked output, so untracked changes only warn.

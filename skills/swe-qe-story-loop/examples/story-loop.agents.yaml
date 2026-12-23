@@ -11,6 +11,7 @@ agents:
     instructions:
       - Write a failing test before fixing a defect.
       - "Keep the diff small: no unrelated refactoring."
+      - After implementation, run the unit tests and do not finish until they pass.
 
   qe:
     model: gpt-6.3-astra-high

@@ -174,6 +174,7 @@ Implement a user story with a software-engineer agent, verify it with a fresh qu
 - Fresh read-only QE agent each round that returns a validated JSON report; QE edits to tracked files fail the round
 - Deterministic static checks for secrets and project-specific forbidden patterns
 - Same SWE session fixes defects; resumable after Ctrl-C, a gate, or the round limit
+- SWE writes unit tests and does not finish implementation or a fix until those tests pass
 - After QE PASS, a new PR agent pushes the story branch and opens a GitHub pull request (`--no-pr` to skip)
 - After the round limit without a pass, skip Done status and open a PR that lists remaining defects
 - After QE PASS, waits for CI and a conflict-free branch, merges the PR, and removes the worktree (`--no-merge` to stop at the PR)

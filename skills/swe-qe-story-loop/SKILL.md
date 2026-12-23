@@ -7,7 +7,7 @@ description: Implement a user story with a software-engineer agent, verify it wi
 
 You (this chat) are the orchestrator. Bash scripts do keys, preflight, isolation, prompts, static checks, and report parsing. You start each engineer **in this same chat** with the Task tool. Do not run `cursor-agent`, Node, or TypeScript. Do not ask the user to open another chat. Do not implement the story yourself.
 
-- **SWE** implements the story. Resume that same Task agent for fixes and finalize.
+- **SWE** implements the story, writes unit tests, and does not finish until those tests pass. Resume that same Task agent for fixes and finalize.
 - **QE** is a new Task agent every round. It sees only the repo, the story, and the diff. It is read-only, reproduces every claim, and returns a JSON report.
 - Defects go back to the same SWE agent. The loop ends on PASS, a gate, or the round limit.
 - **PR** is a new Task agent after QE PASS, and also after the round limit if QE still failed. It follows `raise-github-pull-request`. Default model: `gemini-3-flash`. At the round limit, the PR body lists every remaining defect. Do not mark the story Done in that case.
@@ -19,7 +19,7 @@ The story file is the oracle. QE checks its "Done when" list, standing constrain
 1. **Keys** (no tokens). `check-keys.sh` confirms `GH_TOKEN` unless `--no-pr`. It prints presence and source only. Cursor auth is this chat; no `CURSOR_API_KEY` is required. Do not put tokens in Task prompts.
 2. **Preflight** (no tokens). Resolve the story, check status, open gates, "needs no code", and that dependencies are Done. Refuse otherwise.
 3. **Isolate.** Create a git worktree on `story/<id>` beside the repo (`<repo>.worktrees/<id>`). `--in-place` uses the current checkout.
-4. **Implement.** The driver prints `"action":"spin"` for SWE. You start that agent with Task in this chat. Later fixes **resume** that agent id.
+4. **Implement.** The driver prints `"action":"spin"` for SWE. You start that agent with Task in this chat. SWE implements the story, writes unit tests, and does not finish until those tests pass. Later fixes **resume** that agent id.
 5. **Static checks.** Secrets, `.env`/key files, configured forbidden patterns, empty diff.
 6. **QE round.** You start a **new** Task agent. It fills a criterion table and returns one fenced JSON report. The driver fingerprints tracked files and fails the round if QE edited any.
 7. **Fix.** On FAIL, blocker and major defects go back to the same SWE agent.
@@ -193,3 +193,4 @@ Link each subagent as `[SWE](id)`, `[QE](id)`, `[PR](id)` using the Task agent i
 - **`QE gave no valid report`**: the raw reply is saved as `qe-round-N.raw.txt`.
 - **`PR agent gave no valid report`**: the raw reply is saved as `pr.raw.txt`.
 - **Tests inside the worktree fail on missing modules**: the worktree has no `node_modules`. The SWE installs dependencies as part of its work; if QE reports missing tooling, add the install command to `verifyCommands`.
+- **Unit tests fail after SWE implements or fixes**: resume the same SWE agent and have it fix the failures. SWE must not finish while a unit test that should pass is failing.

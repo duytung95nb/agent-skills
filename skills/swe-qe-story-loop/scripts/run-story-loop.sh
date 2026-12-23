@@ -1,6 +1,6 @@
 #!/bin/bash
 # SWE / QE / PR driver. Deterministic work only: keys, preflight, worktree,
-# prompts, static checks, report parse. Does not start agents.
+# prompts, static checks, report parse, CI wait, merge, cleanup. Does not start agents.
 #
 # This session's parent agent reads the JSON on stdout and starts each agent
 # with the Task tool (local, this chat). Then it re-runs this script with
@@ -22,6 +22,7 @@ EXIT_STARTUP=1
 EXIT_FAILED=2
 EXIT_GATE=3
 EXIT_PREFLIGHT=4
+EXIT_MERGE=5
 
 HELP='Usage: run-story-loop.sh <story-file-or-id> [options]
 
@@ -43,8 +44,13 @@ Options:
   --base <sha>          Diff base for QE (default: HEAD when the run starts)
   --no-commit           Do not commit the result on the story branch (worktree mode)
   --no-pr               Skip opening a pull request after QE passes
+  --no-merge            Stop after the pull request; do not wait, merge, or clean up
+  --merge-method <m>    squash (default), merge, or rebase
+  --merge-timeout <s>   Longest wait for CI and mergeability (default: 1800)
+  --allow-no-checks     Merge a pull request that reports no CI checks
   --allow-paid-providers  Accepted for compatibility; Task subagents inherit this session
   --config <path>       Config file (default: <repo>/.story-loop.json)
+  --agents <path>       Per-agent YAML (default: <repo>/.story-loop.agents.yaml)
   --dry-run             Resolve the story, run preflight, print the prompts, call nothing
   --quiet               Do not print prompt paths twice
   --agent-reply <file>  Full text of the last Task subagent
@@ -53,7 +59,8 @@ Options:
 
 Exit codes: 0 next spin, QE passed, or round-limit PR opened (see qePassed),
 1 startup/config error, 2 run failed or PR failed, 3 blocked on a gate,
-4 preflight refused. When QE still fails at --max-rounds, the loop opens a
+4 preflight refused, 5 PR opened but not merged. After a QE PASS the loop
+waits for CI, merges the pull request, and removes the worktree. When QE still fails at --max-rounds, the loop opens a
 PR that lists remaining defects instead of stopping.
 '
 
@@ -69,9 +76,14 @@ ALLOW_DIRTY=0
 BASE_OVERRIDE=""
 COMMIT=1
 RAISE_PR=1
+MERGE=1
+MERGE_METHOD="squash"
+MERGE_TIMEOUT=1800
+ALLOW_NO_CHECKS=0
 DRY_RUN=0
 QUIET=0
 CONFIG_PATH=""
+AGENTS_PATH=""
 AGENT_REPLY=""
 AGENT_ID=""
 STORY_ARG=""
@@ -90,8 +102,13 @@ while [ "$#" -gt 0 ]; do
     --base) BASE_OVERRIDE="${2:-}"; shift 2 ;;
     --no-commit) COMMIT=0; shift ;;
     --no-pr) RAISE_PR=0; shift ;;
+    --no-merge) MERGE=0; shift ;;
+    --merge-method) MERGE_METHOD="${2:-}"; shift 2 ;;
+    --merge-timeout) MERGE_TIMEOUT="${2:-}"; shift 2 ;;
+    --allow-no-checks) ALLOW_NO_CHECKS=1; shift ;;
     --allow-paid-providers) shift ;;
     --config) CONFIG_PATH="${2:-}"; shift 2 ;;
+    --agents) AGENTS_PATH="${2:-}"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     --quiet) QUIET=1; shift ;;
     --agent-reply) AGENT_REPLY="${2:-}"; shift 2 ;;
@@ -119,6 +136,14 @@ if [ -n "$AGENT_REPLY" ] && [ ! -f "$AGENT_REPLY" ]; then
   storyloop_die "agent reply file does not exist"
 fi
 
+case "$MERGE_METHOD" in
+  squash|merge|rebase) ;;
+  *) storyloop_die "--merge-method must be squash, merge, or rebase" ;;
+esac
+case "$MERGE_TIMEOUT" in
+  ''|*[!0-9]*) storyloop_die "--merge-timeout must be a number of seconds" ;;
+esac
+
 START_DIR="$(pwd)"
 REPO_ROOT="$(git -C "$START_DIR" rev-parse --show-toplevel 2>/dev/null || true)"
 [ -n "$REPO_ROOT" ] || REPO_ROOT="$START_DIR"
@@ -140,6 +165,14 @@ else
   fi
   storyloop_py load_config "$CONFIG_PATH" > "$CONFIG_JSON"
 fi
+
+if [ -z "$AGENTS_PATH" ]; then
+  AGENTS_PATH="$REPO_ROOT/.story-loop.agents.yaml"
+elif [ ! -f "$AGENTS_PATH" ]; then
+  storyloop_die "cannot read agents file $AGENTS_PATH"
+fi
+python3 "$SCRIPT_DIR/agents.py" merge "$CONFIG_JSON" "$AGENTS_PATH" > "$TMP/merged.json"
+mv "$TMP/merged.json" "$CONFIG_JSON"
 
 STORY_JSON="$TMP/story.json"
 storyloop_py resolve_story "$REPO_ROOT" "$STORY_ARG" "$CONFIG_JSON" > "$STORY_JSON"
@@ -172,9 +205,15 @@ if [ "$MAX_ROUNDS" -lt 1 ]; then
 fi
 
 SHARED_MODEL="${MODEL:-${STORY_LOOP_MODEL:-}}"
-SWE_MODEL="${SWE_MODEL:-${SHARED_MODEL:-grok-4.7-high}}"
-QE_MODEL="${QE_MODEL:-${SHARED_MODEL:-cursor-grok-4.6-high}}"
-PR_MODEL="${PR_MODEL:-${STORY_LOOP_PR_MODEL:-gemini-3-flash}}"
+SWE_MODEL="${SWE_MODEL:-$SHARED_MODEL}"
+QE_MODEL="${QE_MODEL:-$SHARED_MODEL}"
+PR_MODEL="${PR_MODEL:-${STORY_LOOP_PR_MODEL:-}}"
+[ -n "$SWE_MODEL" ] || SWE_MODEL="$(storyloop_json_get "$CONFIG_JSON" agents.swe.model)"
+[ -n "$QE_MODEL" ] || QE_MODEL="$(storyloop_json_get "$CONFIG_JSON" agents.qe.model)"
+[ -n "$PR_MODEL" ] || PR_MODEL="$(storyloop_json_get "$CONFIG_JSON" agents.pr.model)"
+SWE_MODEL="${SWE_MODEL:-grok-4.7-high}"
+QE_MODEL="${QE_MODEL:-cursor-grok-4.6-high}"
+PR_MODEL="${PR_MODEL:-gemini-3-flash}"
 
 check_keys_args=()
 [ "$RAISE_PR" = 0 ] && check_keys_args+=(--no-pr)
@@ -202,6 +241,7 @@ fi
 PR_SKILL="$(storyloop_pr_skill_dir "$SCRIPT_DIR" || true)"
 
 if [ "$DRY_RUN" = 1 ]; then
+  echo "Models: SWE=$SWE_MODEL QE=$QE_MODEL PR=$PR_MODEL"
   echo "=== SWE implement prompt ==="
   storyloop_swe_implement_prompt "<workdir>" "$STORY_ID" "$STORY_FILE" "$CONFIG_JSON"
   echo
@@ -210,7 +250,7 @@ if [ "$DRY_RUN" = 1 ]; then
   storyloop_qe_prompt "<workdir>" "$STORY_ID" "$STORY_FILE" "$CONFIG_JSON" "<base-sha>" 1 "$TMP/static.json"
   echo
   echo "=== PR prompt (after QE PASS) ==="
-  storyloop_pr_prompt "<workdir>" "$STORY_ID" "$STORY_FILE" "<base-sha>" "story/$STORY_ID" "$PR_SKILL"
+  storyloop_pr_prompt "<workdir>" "$STORY_ID" "$STORY_FILE" "<base-sha>" "story/$STORY_ID" "$PR_SKILL" "" "$CONFIG_JSON"
   if [ "$PROBLEM_COUNT" != 0 ]; then
     exit "$EXIT_PREFLIGHT"
   fi
@@ -278,13 +318,17 @@ emit_done() {
     storyloop_log "[DONE] $STORY_ID did not pass QE after $ROUND round(s); published with remaining defects"
   fi
   [ -n "$PR_URL" ] && storyloop_log "  pull request: $PR_URL"
-  if [ -n "$BRANCH" ]; then
+  local merged
+  merged="$(storyloop_json_get "$STATE_PATH" merged)"
+  if [ "$merged" = "true" ]; then
+    storyloop_log "  merged; run git pull on the base branch before the next story"
+  elif [ -n "$BRANCH" ]; then
     storyloop_log "  review: git diff ${BASE_SHA:0:7}..$BRANCH"
     storyloop_log "  cleanup: git worktree remove $WORKDIR"
   fi
-  python3 - "$STORY_ID" "$ROUND" "$PR_URL" "$BRANCH" "$WORKDIR" "$BASE_SHA" "$qe_passed" "$remaining" <<'PY'
+  python3 - "$STORY_ID" "$ROUND" "$PR_URL" "$BRANCH" "$WORKDIR" "$BASE_SHA" "$qe_passed" "$remaining" "$merged" <<'PY'
 import json, os, sys
-story, round_, url, branch, workdir, base, qe_passed, defects_path = sys.argv[1:9]
+story, round_, url, branch, workdir, base, qe_passed, defects_path, merged = sys.argv[1:10]
 defects = []
 if qe_passed != "true" and os.path.isfile(defects_path):
     defects = json.load(open(defects_path))
@@ -295,6 +339,7 @@ json.dump({
     "round": int(round_),
     "qePassed": qe_passed == "true",
     "prUrl": url or None,
+    "merged": merged == "true",
     "branch": branch or None,
     "workdir": workdir,
     "baseSha": base,
@@ -336,10 +381,10 @@ write_and_spin_swe() {
   if [ "$kind" = "implement" ]; then
     storyloop_swe_implement_prompt "$WORKDIR" "$STORY_ID" "$STORY_FILE" "$CONFIG_JSON" > "$RUN_DIR/prompt.txt"
   elif [ "$kind" = "continue" ]; then
-    storyloop_swe_continue_prompt "$WORKDIR" "$STORY_ID" "$STORY_FILE" > "$RUN_DIR/prompt.txt"
+    storyloop_swe_continue_prompt "$WORKDIR" "$STORY_ID" "$STORY_FILE" "$CONFIG_JSON" > "$RUN_DIR/prompt.txt"
   elif [ "$kind" = "fix" ]; then
     storyloop_json_get "$STATE_PATH" pendingDefects > "$RUN_DIR/pending-defects.json"
-    storyloop_swe_fix_prompt "$WORKDIR" "$STORY_ID" "$STORY_FILE" "$ROUND" "$RUN_DIR/pending-defects.json" > "$RUN_DIR/prompt.txt"
+    storyloop_swe_fix_prompt "$WORKDIR" "$STORY_ID" "$STORY_FILE" "$ROUND" "$RUN_DIR/pending-defects.json" "$CONFIG_JSON" > "$RUN_DIR/prompt.txt"
   else
     storyloop_swe_finalize_prompt "$WORKDIR" "$STORY_ID" "$STORY_FILE" "$CONFIG_JSON" "$ROUND" > "$RUN_DIR/prompt.txt"
   fi
@@ -412,9 +457,34 @@ write_and_spin_pr() {
     storyloop_json_get "$STATE_PATH" pendingDefects > "$RUN_DIR/pending-defects.json"
     defects="$RUN_DIR/pending-defects.json"
   fi
-  storyloop_pr_prompt "$WORKDIR" "$STORY_ID" "$STORY_FILE" "$BASE_SHA" "$BRANCH" "$PR_SKILL" "$defects" > "$RUN_DIR/prompt.txt"
+  storyloop_pr_prompt "$WORKDIR" "$STORY_ID" "$STORY_FILE" "$BASE_SHA" "$BRANCH" "$PR_SKILL" "$defects" "$CONFIG_JSON" > "$RUN_DIR/prompt.txt"
   save_patch '{"awaiting":"PR:raise"}'
   emit_spin "PR:raise" "PR" "$PR_MODEL" ""
+}
+
+merge_pull_request() {
+  local head verified code=0
+  head="$(storyloop_head_sha "$WORKDIR")"
+  verified="$(storyloop_json_get "$STATE_PATH" verifiedSha)"
+  if [ -n "$BRANCH" ] && ! storyloop_is_clean "$WORKDIR" '^\.story-loop/'; then
+    emit_stop "$EXIT_MERGE" "not merged: $WORKDIR has uncommitted changes. Commit them or discard them, then --resume."
+  fi
+  if [ "$head" != "$verified" ]; then
+    # Never merge commits QE has not seen.
+    storyloop_log "[Merge] the branch changed after QE passed; verifying again"
+    save_patch '{"phase":"verifying","awaiting":""}'
+    advance
+    return
+  fi
+  local args=(--repo "$REPO_ROOT" --workdir "$WORKDIR" --branch "$BRANCH" --url "$PR_URL" --sha "$head"
+    --method "$MERGE_METHOD" --timeout "$MERGE_TIMEOUT")
+  [ "$ALLOW_NO_CHECKS" = 1 ] && args+=(--allow-no-checks)
+  python3 "$SCRIPT_DIR/merge.py" "${args[@]}" > "$RUN_DIR/merge.json" || code=$?
+  if [ "$code" != 0 ]; then
+    emit_stop "$EXIT_MERGE" "not merged: $(storyloop_json_get "$RUN_DIR/merge.json" error). Pull request: $PR_URL. Fix it, then --resume."
+  fi
+  save_patch '{"phase":"done","merged":true}'
+  emit_done
 }
 
 init_state() {
@@ -423,9 +493,9 @@ init_state() {
   sha="${BASE_OVERRIDE:-$(storyloop_head_sha "$workdir")}"
   local phase="implementing"
   [ "$QE_ONLY" = 1 ] && phase="verifying"
-  python3 - "$STATE_PATH" "$STORY_ID" "$sha" "$workdir" "$branch" "$phase" "$MAX_ROUNDS" "$SWE_MODEL" "$QE_MODEL" "$PR_MODEL" "$COMMIT" "$RAISE_PR" "$IN_PLACE" <<'PY'
+  python3 - "$STATE_PATH" "$STORY_ID" "$sha" "$workdir" "$branch" "$phase" "$MAX_ROUNDS" "$SWE_MODEL" "$QE_MODEL" "$PR_MODEL" "$COMMIT" "$RAISE_PR" "$IN_PLACE" "$MERGE" <<'PY'
 import json, sys
-path, story, sha, workdir, branch, phase, rounds, swe, qe, pr, commit, raise_pr, in_place = sys.argv[1:14]
+path, story, sha, workdir, branch, phase, rounds, swe, qe, pr, commit, raise_pr, in_place, merge = sys.argv[1:15]
 state = {
     "storyId": story,
     "baseSha": sha,
@@ -441,6 +511,7 @@ state = {
     "commit": commit == "1",
     "raisePr": raise_pr == "1",
     "inPlace": in_place == "1",
+    "merge": merge == "1",
 }
 if branch:
     state["branch"] = branch
@@ -458,7 +529,7 @@ if [ -f "$STATE_PATH" ]; then
   if [ "$RESUME" != 1 ] && [ "$NEVER_STARTED" != 1 ] && [ -z "$AGENT_REPLY" ]; then
     emit_stop "$EXIT_PREFLIGHT" "state already exists at $STATE_PATH. Use --resume to continue, or delete $RUN_DIR to start over."
   fi
-  if [ ! -d "$WORKDIR" ]; then
+  if [ ! -d "$WORKDIR" ] && [ "$PHASE" != "done" ] && [ "$PHASE" != "merging" ]; then
     emit_stop "$EXIT_PREFLIGHT" "working directory $WORKDIR from the earlier run is gone"
   fi
   if [ "$RESUME" = 1 ] && [ -n "$MAX_ROUNDS" ]; then
@@ -491,6 +562,10 @@ else
     fi
     init_state "$REPO_ROOT"
   fi
+fi
+
+if [ "$MERGE" = 0 ]; then
+  save_patch '{"merge":false}'
 fi
 
 # Resume may raise the round cap stored in state.
@@ -668,9 +743,15 @@ for x in d:
         err="$(storyloop_json_get "$RUN_DIR/pr.json" error)"
         emit_stop "$EXIT_FAILED" "opening the pull request failed: ${err:-see pr.json}"
       fi
-      save_patch "$(python3 - "$url" <<'PY'
+      local next="done" verified=""
+      if [ "$(storyloop_json_get "$STATE_PATH" merge)" = "true" ] &&
+         [ "$(storyloop_json_get "$STATE_PATH" qePassed)" = "true" ]; then
+        next="merging"
+        verified="$(storyloop_head_sha "$WORKDIR")"
+      fi
+      save_patch "$(python3 - "$url" "$next" "$verified" <<'PY'
 import json, sys
-print(json.dumps({"prUrl": sys.argv[1], "phase": "done", "awaiting": ""}))
+print(json.dumps({"prUrl": sys.argv[1], "phase": sys.argv[2], "verifiedSha": sys.argv[3], "awaiting": ""}))
 PY
 )"
       ;;
@@ -730,6 +811,17 @@ advance() {
         emit_done
       fi
       write_and_spin_pr
+      ;;
+    merging)
+      if [ "$(storyloop_json_get "$STATE_PATH" merge)" != "true" ]; then
+        save_patch '{"phase":"done"}'
+        emit_done
+      fi
+      # A worktree already removed by hand still needs its merge confirmed.
+      if [ ! -d "$WORKDIR" ]; then
+        emit_stop "$EXIT_MERGE" "not confirmed: $WORKDIR is gone. Check $PR_URL."
+      fi
+      merge_pull_request
       ;;
     done)
       emit_done

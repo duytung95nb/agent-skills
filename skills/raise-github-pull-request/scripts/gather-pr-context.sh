@@ -83,7 +83,7 @@ fi
 put gh_ok "$GH_OK"
 put gh_error "$GH_ERROR"
 put gh_login "$GH_LOGIN"
-put token_source "${GITHUB_TOKEN_SOURCE:-}"
+put token_source "${GH_TOKEN_SOURCE:-}"
 
 DEFAULT=""
 REPO=""

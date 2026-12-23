@@ -16,8 +16,9 @@ Run this only when the user asked to raise, open, or create a pull request. Push
 The scripts load it themselves and never print it. Resolution order:
 
 1. `GH_TOKEN` already in the environment
-2. `GITHUB_TOKEN` in the environment, copied to `GH_TOKEN`
-3. `GH_TOKEN` or `GITHUB_TOKEN` in the repository `.env` or `.env.local`
+2. `GH_TOKEN` in the repository `.env` or `.env.local`
+
+No other variable is used as a GitHub token.
 
 If `gh.ok` is false because no token is set, ask the user to set `GH_TOKEN`. A classic token needs the `repo` scope. Create one at https://github.com/settings/tokens. Do not tell them to run `gh auth login` or `gh auth setup-git`.
 

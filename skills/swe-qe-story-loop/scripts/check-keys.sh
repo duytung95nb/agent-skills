@@ -142,7 +142,7 @@ emit_status() {
   fi
 }
 
-GH_HIT="$(lookup GH_TOKEN GITHUB_TOKEN || true)"
+GH_HIT="$(lookup GH_TOKEN || true)"
 GH_REQUIRED=1
 [ "$NO_PR" = 1 ] && GH_REQUIRED=0
 

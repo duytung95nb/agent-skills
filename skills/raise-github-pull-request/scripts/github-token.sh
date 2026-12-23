@@ -4,8 +4,8 @@
 #
 # Resolution order:
 #   1. GH_TOKEN already in the environment
-#   2. GITHUB_TOKEN in the environment
-#   3. GH_TOKEN or GITHUB_TOKEN in <repo>/.env or <repo>/.env.local
+#   2. GH_TOKEN in <repo>/.env or <repo>/.env.local
+# No other variable is used as a GitHub token.
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   echo "error: source scripts/github-token.sh from another script; do not execute it" >&2
@@ -21,19 +21,14 @@ esac
 
 _load_github_token() {
   if [ -n "${GH_TOKEN:-}" ]; then
-    GITHUB_TOKEN_SOURCE="environment"
-    return 0
-  fi
-  if [ -n "${GITHUB_TOKEN:-}" ]; then
-    export GH_TOKEN="$GITHUB_TOKEN"
-    GITHUB_TOKEN_SOURCE="environment"
+    GH_TOKEN_SOURCE="environment"
     return 0
   fi
 
   local root file value
   root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
   if [ -z "$root" ]; then
-    GITHUB_TOKEN_SOURCE=""
+    GH_TOKEN_SOURCE=""
     return 1
   fi
 
@@ -42,8 +37,6 @@ _load_github_token() {
     value="$(python3 - "$file" << 'PY'
 import sys
 path = sys.argv[1]
-keys = ("GH_TOKEN", "GITHUB_TOKEN")
-found = {}
 with open(path, encoding="utf-8", errors="replace") as handle:
     for raw in handle:
         line = raw.strip()
@@ -55,31 +48,28 @@ with open(path, encoding="utf-8", errors="replace") as handle:
             continue
         name, val = line.split("=", 1)
         name = name.strip()
-        if name not in keys or name in found:
+        if name != "GH_TOKEN":
             continue
         val = val.strip()
         if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
             val = val[1:-1]
         if val:
-            found[name] = val
-for key in keys:
-    if key in found:
-        sys.stdout.write(found[key])
-        break
+            sys.stdout.write(val)
+            break
 PY
 )"
     if [ -n "$value" ]; then
       export GH_TOKEN="$value"
       unset value
       case "$file" in
-        *.local) GITHUB_TOKEN_SOURCE=".env.local" ;;
-        *) GITHUB_TOKEN_SOURCE=".env" ;;
+        *.local) GH_TOKEN_SOURCE=".env.local" ;;
+        *) GH_TOKEN_SOURCE=".env" ;;
       esac
       return 0
     fi
   done
 
-  GITHUB_TOKEN_SOURCE=""
+  GH_TOKEN_SOURCE=""
   return 1
 }
 

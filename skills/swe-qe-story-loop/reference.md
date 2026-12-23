@@ -33,6 +33,26 @@ All fields are optional. Unknown fields are rejected.
 | `scrubEnv` | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` | Documented for tests; Task subagents inherit this chat's environment |
 | `maxRounds` | `3` | QE rounds. After the last FAIL, a PR is opened with remaining defects listed |
 
+## `.story-loop.agents.yaml`
+
+Per-agent settings. Optional; `--agents <path>` reads another file. Unknown roles and fields are rejected.
+
+| Field (under `agents.swe`, `.qe`, `.pr`) | Type | Purpose |
+| --- | --- | --- |
+| `model` | string | Task model id |
+| `persona` | string | Who the agent is. Use `\|` for several lines |
+| `instructions` | list | Extra rules for this agent |
+| `context` | list | Extra files or notes this agent reads first |
+| `skills` | list | Skill files this agent reads and follows |
+
+Model precedence, highest first: `--swe-model` / `--qe-model` / `--pr-model`; then `--model` or `$STORY_LOOP_MODEL` (SWE and QE) or `$STORY_LOOP_PR_MODEL` (PR); then this file; then the built-in default.
+
+Models are fixed when a run starts and kept on `--resume`. Persona and lists are read again on every driver call, so pass the same `--agents` each time. They are added to the prompt ahead of the built-in rules, which take precedence: for example, QE stays read-only.
+
+`sweConstraints` and `qeChecks` in `.story-loop.json` still apply. Put rules about the repository there, and settings about an agent here.
+
+The file is parsed without a YAML library. Supported: nested mappings, lists of strings, plain or quoted strings, `|` and `>` blocks, comments. Flow collections (other than `[]`), anchors, and tags are errors. Quote any text that contains `: `.
+
 ## QE report
 
 QE ends its reply with one fenced `json` block. The driver validates it and, if it is missing or invalid, asks the same QE agent once to restate it.
@@ -78,6 +98,21 @@ The PR agent ends with one fenced `json` block.
 
 `created` and `existing` require `url`. `failed` fails the run (exit 2) even if the rest of the loop finished; `--resume` retries only the PR phase.
 
+## Merge
+
+Runs only when QE passed, a PR was opened, and `--no-merge` was not given. `scripts/merge.py` polls `gh pr view` every 30 seconds (`$STORY_LOOP_MERGE_INTERVAL`).
+
+| Requirement | Otherwise |
+| --- | --- |
+| PR is open and not a draft | stop |
+| No conflicts, not behind a base that requires up to date | stop |
+| Latest run of every check, required or not, is success, neutral, or skipped | failed: stop. Running: wait |
+| At least one check exists | wait 120 seconds (`$STORY_LOOP_CHECKS_GRACE`), then stop unless `--allow-no-checks` |
+| GitHub head is the commit verified in this run | wait |
+| `mergeable`, and not blocked by branch protection | wait |
+
+All of it must hold on two polls in a row. The merge uses `--match-head-commit`, and never `--admin`. With a merge queue, the driver waits until the PR is actually merged. The result is saved to `merge.json`.
+
 After QE PASS, the PR title and body mention that QE passed. After the round limit, they must not claim a pass. The body includes a Remaining QE defects section copied from the last QE report.
 
 ## Run directory
@@ -91,11 +126,12 @@ After QE PASS, the PR title and body mention that QE passed. After the round lim
   qe-round-N.raw.txt    full QE reply
   pending-defects.json  last blocking+minor defect list (also used at the round limit)
   pr.json               PR agent report
+  merge.json            merge and cleanup result
   pr.raw.txt            full PR agent reply
 <repo>.worktrees/<id>/  git worktree on branch story/<id> (worktree mode)
 ```
 
-`state.phase` is one of `implementing`, `verifying`, `fixing`, `finalizing`, `raising-pr`, `done`. `--resume` re-enters at the phase on disk. The software-engineer Task agent is resumed with the id in `sweAgentId`. Each QE round and the PR agent are new Task agents in this chat.
+`state.phase` is one of `implementing`, `verifying`, `fixing`, `finalizing`, `raising-pr`, `merging`, `done`. `--resume` re-enters at the phase on disk. The software-engineer Task agent is resumed with the id in `sweAgentId`. Each QE round and the PR agent are new Task agents in this chat.
 
 The driver stdout is one JSON object:
 
@@ -124,7 +160,7 @@ The parent chat starts that agent with the Task tool, then re-runs the driver wi
 - **Worktree beside the repo.** Test runners in the main checkout never scan it, and the editor checkout stays clean. Task agents are told to use that workdir for every command.
 - **Gates stop the loop.** If the story says to stop at an open decision and the code guesses it, QE returns `BLOCKED_ON_GATE` and the driver exits 3 instead of publishing.
 - **Agents are Task subagents in this chat.** `run-story-loop.sh` is bash. It never starts `cursor-agent` and has no TypeScript. The parent session reads `action: spin` and starts `generalPurpose` local Task agents.
-- **Credentials stay out of prompts.** `check-keys.sh` reports only `ok` and the source for `GH_TOKEN` / `GITHUB_TOKEN`. Cursor auth is the current chat. GitHub tokens are loaded by `raise-github-pull-request` scripts at command time.
+- **Credentials stay out of prompts.** `check-keys.sh` reports only `ok` and the source for `GH_TOKEN`, the only variable used as a GitHub token. Cursor auth is the current chat. GitHub tokens are loaded by `raise-github-pull-request` scripts at command time.
 
 ## Adapting to another repository
 

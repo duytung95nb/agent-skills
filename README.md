@@ -202,6 +202,25 @@ Open a GitHub pull request for the current branch with the GitHub CLI. Gathers b
 
 **Requires:** `git`, `gh`, `python3`, and a GitHub token in `GH_TOKEN` (environment or `.env`). No `gh auth login`.
 
+### github-agent-comms
+
+Ask a human for a blocking decision on a GitHub pull request or issue, then watch that thread until they reply from GitHub mobile. The reply is `continue`, `drop`, `wait`, or a free-text answer.
+
+**Use when:**
+- The agent is blocked on a question, an unresolved dependency, or a choice to continue, drop, or wait
+- The user is away from the laptop and still has GitHub mobile
+- "Ping me on GitHub"
+- "Ask me on the PR"
+- "Watch for my reply"
+
+**Features:**
+- Posts an @mention comment on the current open pull request, or on a reused `[agent-inbox]` issue
+- Watch loop polls the thread every 2 minutes until an allowed author replies, or until the timeout
+- Parses only a decision token and a capped answer; comment text is treated as untrusted
+- Accepts replies only from the mentioned login, the token user, and any `--from` logins
+
+**Requires:** `git`, `gh`, `python3`, and a GitHub token in `GH_TOKEN` (environment or `.env`). No `gh auth login`.
+
 ### vercel-deploy-claimable
 
 Deploy applications and websites to Vercel. Prefers git-push deploys on a linked project, falls back to the Vercel CLI, and uses `vercel deploy --temporary` when no login is available. Temporary deployments return a claim URL so users can keep them.

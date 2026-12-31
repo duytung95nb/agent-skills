@@ -37,11 +37,54 @@ All fields are optional. Unknown fields are rejected.
 | `commandTimeout` | `600` | Seconds a workdir command may run without progress before it is treated as hung |
 | `maxHangRetries` | `2` | Hang recoveries per spin. After that the driver stops |
 
+## Crew roster and cards
+
+Every run loads `crew/roster.yaml` from the skill directory. Unknown roles and fields are rejected. The five roles `swe`, `qe`, `pr`, `ci`, and `learn` are required.
+
+| Field (under `crew.swe`, `.qe`, `.pr`, `.ci`, `.learn`) | Values | Purpose |
+| --- | --- | --- |
+| `model` | Task model id | Default model for that role |
+| `session` | `resume` or `fresh` | Resume the same Task agent, or start a new one |
+| `writes` | `true`, `false`, `git-only`, or `crew-only` | May edit the worktree; read-only with a tracked-file fingerprint; git publish only; or `.story-loop.crew/` only |
+| `report` | `none`, `qe`, `pr`, `ci`, or `learn` | JSON report the role must return |
+| `card` | relative path | Markdown card injected into that role's prompt |
+
+Prompt order for a role:
+
+1. skill `crew/shared.md`
+2. skill role card
+3. asset `<repo>/.story-loop.crew/shared.md` if present
+4. asset `<repo>/.story-loop.crew/<role>.md` if present
+5. `.story-loop.agents.yaml` overlay
+6. this story's task rules
+
+Task rules take precedence over the cards. Extensions are loaded from the asset repo root, never from the story worktree. A missing `.story-loop.crew/` file is allowed. A present file extends the matching skill card; it does not replace it. Copy `examples/story-loop.crew/` into the asset repo and commit it. Do not put durable lessons only under `.story-loop/runs/`.
+
+A skill-wide lesson belongs on the skill role card. A repo lesson belongs on the asset extension. A change to how the driver starts or polices a role belongs on the roster.
+
+The roster uses the same YAML subset as `.story-loop.agents.yaml`.
+
+## `.story-loop.crew/`
+
+Committed path in the asset repo:
+
+```text
+<asset-repo>/.story-loop.crew/
+  shared.md
+  swe.md
+  qe.md
+  pr.md
+  ci.md
+  learn.md
+```
+
+`--dry-run` prints the skill card and any asset extension.
+
 ## `.story-loop.agents.yaml`
 
-Per-agent settings. Optional; `--agents <path>` reads another file. Unknown roles and fields are rejected.
+Per-agent overlay. Optional; `--agents <path>` reads another file. Unknown roles and fields are rejected. This file can override `model` and add persona or instructions. It cannot change `session` or `writes`.
 
-| Field (under `agents.swe`, `.qe`, `.pr`, `.ci`) | Type | Purpose |
+| Field (under `agents.swe`, `.qe`, `.pr`, `.ci`, `.learn`) | Type | Purpose |
 | --- | --- | --- |
 | `model` | string | Task model id |
 | `persona` | string | Who the agent is. Use `\|` for several lines |
@@ -49,7 +92,7 @@ Per-agent settings. Optional; `--agents <path>` reads another file. Unknown role
 | `context` | list | Extra files or notes this agent reads first |
 | `skills` | list | Skill files this agent reads and follows |
 
-Model precedence, highest first: `--swe-model` / `--qe-model` / `--pr-model` / `--ci-model`; then `--model` or `$STORY_LOOP_MODEL` (SWE and QE) or `$STORY_LOOP_PR_MODEL` (PR); then this file; then the built-in default. `--model` does not change the CI agent.
+Model precedence, highest first: `--swe-model` / `--qe-model` / `--pr-model` / `--ci-model` / `--learn-model`; then `--model` or `$STORY_LOOP_MODEL` (SWE and QE) or `$STORY_LOOP_PR_MODEL` (PR); then this file; then `crew/roster.yaml`. `--model` does not change the CI or LEARN agent.
 
 Models are fixed when a run starts and kept on `--resume`. Persona and lists are read again on every driver call, so pass the same `--agents` each time. They are added to the prompt ahead of the built-in rules, which take precedence: for example, QE stays read-only.
 
@@ -129,6 +172,29 @@ PASS requires at least one check, every check `pass` or `skipped`, and an empty 
 
 CI runs after every opened pull request, including a round-limit PR. After a QE PASS, a CI fix is pushed, then QE runs again before merge. After a round-limit PR, a CI fix is pushed and CI is checked again without another QE round. CI fix rounds are capped by `maxRounds`.
 
+## Learn report
+
+LEARN ends its reply with one fenced `json` block. The driver validates it and, if it is missing or invalid, asks the same LEARN agent once to restate it. Prefer the reply JSON so the driver owns the files.
+
+```json
+{
+  "storyId": "US-07",
+  "verdict": "PROPOSE | NONE",
+  "lessons": [
+    {
+      "role": "qe",
+      "rule": "Run the project's typecheck and record the exit code.",
+      "evidence": "QE round 1 passed without running typecheck; CI later failed typecheck.",
+      "target": ".story-loop.crew/qe.md"
+    }
+  ]
+}
+```
+
+`NONE` means no lesson pull request. `PROPOSE` requires at least one lesson. At most two lessons per role. `role` is `shared`, `swe`, `qe`, `pr`, `ci`, or `learn`. `target` must be `.story-loop.crew/<role>.md`.
+
+LEARN runs after a successful feature merge, and after a round-limit publish. `--no-learn` skips it. `--no-pr` skips it unless `--learn` is set and `GH_TOKEN` is present. `--learn` also runs it after `--no-merge`. The lesson worktree is `<repo>.worktrees/lessons-<id>` on branch `crew/lessons-<id>`, created from the default branch. Lesson commits never go on `story/<id>`. The driver appends accepted bullets, then LEARN opens a pull request into the default branch. That pull request is never merged by this loop. If another `crew/lessons-*` pull request is already open, the driver stops. Do not force-push.
+
 ## Merge
 
 Runs only when QE passed, CI passed, a PR was opened, and `--no-merge` was not given. `scripts/merge.py` polls `gh pr view` every 30 seconds (`$STORY_LOOP_MERGE_INTERVAL`).
@@ -165,10 +231,15 @@ After QE PASS, the PR title and body mention that QE passed. After the round lim
   pr.raw.txt            full PR agent reply
   ci-round-N.json       validated CI report
   ci-round-N.raw.txt    full CI agent reply
+  learn.raw.txt         full LEARN proposal reply
+  lesson-proposal.json  validated learn report
+  lesson-pr.json        lesson pull request report
+  lesson-pr.raw.txt     full lesson pull request reply
 <repo>.worktrees/<id>/  git worktree on branch story/<id> (worktree mode)
+<repo>.worktrees/lessons-<id>/  git worktree on branch crew/lessons-<id>
 ```
 
-`state.phase` is one of `implementing`, `verifying`, `fixing`, `finalizing`, `raising-pr`, `checking-ci`, `fixing-ci`, `merging`, `done`. `--resume` re-enters at the phase on disk. The software-engineer Task agent is resumed with the id in `sweAgentId`. Each QE round, the PR agent, and each CI round are new Task agents in this chat.
+`state.phase` is one of `implementing`, `verifying`, `fixing`, `finalizing`, `raising-pr`, `checking-ci`, `fixing-ci`, `merging`, `learning`, `raising-lesson-pr`, `done`. `--resume` re-enters at the phase on disk. After a feature merge, `--resume` re-enters learn without merging again. The software-engineer Task agent is resumed with the id in `sweAgentId`. Each QE round, the PR agent, each CI round, and each LEARN spin are new Task agents in this chat.
 
 The driver stdout is one JSON object:
 
@@ -176,11 +247,13 @@ The driver stdout is one JSON object:
 {
   "action": "spin | done | stop",
   "label": "SWE:implement",
-  "role": "SWE | QE | PR | CI",
+  "role": "SWE | QE | PR | CI | LEARN",
   "model": "grok-4.7-high",
   "promptFile": ".../prompt.txt",
   "workdir": "...",
   "resume": null,
+  "session": "resume",
+  "writes": "true",
   "subagentType": "generalPurpose",
   "environment": "local",
   "runInBackground": true,
@@ -198,10 +271,11 @@ The parent chat starts that agent with the Task tool, then re-runs the driver wi
 
 ## Design choices
 
-- **Cold QE, warm SWE, cold PR, cold CI.** QE has no memory, so it checks what is on disk. SWE is resumed so fixes build on the original chat. The PR agent is a new chat so it cannot rewrite the verified (or exhausted) code under the guise of publishing. The CI agent is a new chat so it reports the GitHub checks as they are, then SWE fixes any failure.
+- **Crew roster owns role policy.** `crew/roster.yaml` sets model, session, writes, report, and card for SWE, QE, PR, CI, and LEARN. Cold QE, warm SWE, cold PR, cold CI, and cold LEARN are roster values: QE has no memory, so it checks what is on disk. SWE is resumed so fixes build on the original chat. The PR agent is a new chat so it cannot rewrite the verified (or exhausted) code under the guise of publishing. The CI agent is a new chat so it reports the GitHub checks as they are, then SWE fixes any failure. LEARN is a new chat so lesson extraction stays separate from feature development.
+- **Asset repos extend cards.** Skill cards stay the default. `.story-loop.crew/` in the asset repo adds rules; it does not replace the skill cards.
 - **SWE owns passing unit tests.** After implement, continue, and fix, SWE runs the project's unit tests and does not finish until they pass. QE still re-runs the tests independently.
-- **PR after PASS or after the round limit.** Finalize and Done status run only on PASS. At `--max-rounds` with remaining defects, skip finalize, commit the work, and open a PR that lists every remaining defect. `--no-pr` skips publishing. `--model` does not change the PR agent; that stays `gemini-3-flash` unless `--pr-model` or `$STORY_LOOP_PR_MODEL` is set.
-- **CI after the PR.** A dedicated agent waits until every check finishes. Failures go back to SWE, the same way QE defects do. Merge waits for QE PASS and CI PASS. `--model` does not change the CI agent; that stays `cursor-grok-4.6-high` unless `--ci-model` is set.
+- **PR after PASS or after the round limit.** Finalize and Done status run only on PASS. At `--max-rounds` with remaining defects, skip finalize, commit the work, and open a PR that lists every remaining defect. `--no-pr` skips publishing. `--model` does not change the PR agent; that stays the roster PR model unless `--pr-model` or `$STORY_LOOP_PR_MODEL` is set.
+- **CI after the PR.** A dedicated agent waits until every check finishes. Failures go back to SWE, the same way QE defects do. Merge waits for QE PASS and CI PASS. `--model` does not change the CI agent; that stays the roster CI model unless `--ci-model` is set.
 - **Report in the reply, not a file.** QE needs no write permission, which keeps its read-only rule enforceable. The driver writes the files.
 - **Tamper check on tracked files only.** Test runs often create untracked output, so untracked changes only warn.
 - **Worktree beside the repo.** Test runners in the main checkout never scan it, and the editor checkout stays clean. Task agents are told to use that workdir for every command.
@@ -221,4 +295,4 @@ The parent chat starts that agent with the Task tool, then re-runs the driver wi
 
 - Local runtime only, one story at a time. Parallel stories need separate worktrees, which `<id>` naming already gives, but each run needs its own invocation.
 - Verification needing another operating system, real hardware, or live credentials is reported `unverifiable`, never passed.
-- Task model ids must be ones this Cursor session accepts. Defaults are `grok-4.7-high` (SWE), `cursor-grok-4.6-high` (QE), `gemini-3-flash` (PR), and `cursor-grok-4.6-high` (CI).
+- Task model ids must be ones this Cursor session accepts. Defaults come from `crew/roster.yaml`: `grok-4.7-high` (SWE), `cursor-grok-4.6-high` (QE), `gemini-3-flash` (PR), `cursor-grok-4.6-high` (CI), and `cursor-grok-4.6-high` (LEARN).

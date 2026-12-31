@@ -82,10 +82,95 @@ storyloop_create_worktree() {
   fi
 }
 
+storyloop_main_checkout() {
+  local start="$1" toplevel common
+  toplevel="$(git -C "$start" rev-parse --show-toplevel 2>/dev/null || true)"
+  [ -n "$toplevel" ] || { printf '%s\n' "$start"; return; }
+  if [ -d "$toplevel/.git" ]; then
+    printf '%s\n' "$toplevel"
+    return
+  fi
+  common="$(git -C "$start" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+  if [ -z "$common" ]; then
+    common="$(git -C "$start" rev-parse --git-common-dir)"
+    case "$common" in
+      /*) ;;
+      *) common="$toplevel/$common" ;;
+    esac
+  fi
+  printf '%s\n' "$(dirname "$common")"
+}
+
+storyloop_default_branch() {
+  local repo="$1" ref current
+  ref="$(git -C "$repo" symbolic-ref --quiet refs/remotes/origin/HEAD 2>/dev/null || true)"
+  if [ -n "$ref" ]; then
+    printf '%s\n' "${ref#refs/remotes/origin/}"
+    return 0
+  fi
+  if git -C "$repo" rev-parse --verify --quiet origin/main >/dev/null; then
+    printf 'main\n'
+    return 0
+  fi
+  if git -C "$repo" rev-parse --verify --quiet origin/master >/dev/null; then
+    printf 'master\n'
+    return 0
+  fi
+  current="$(git -C "$repo" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+  if [ -n "$current" ] && [ "$current" != "HEAD" ]; then
+    printf '%s\n' "$current"
+    return 0
+  fi
+  if git -C "$repo" rev-parse --verify --quiet main >/dev/null; then
+    printf 'main\n'
+    return 0
+  fi
+  if git -C "$repo" rev-parse --verify --quiet master >/dev/null; then
+    printf 'master\n'
+    return 0
+  fi
+  return 1
+}
+
+storyloop_default_start_ref() {
+  local repo="$1" branch="$2"
+  if git -C "$repo" rev-parse --verify --quiet "origin/$branch" >/dev/null; then
+    printf 'origin/%s\n' "$branch"
+    return 0
+  fi
+  if git -C "$repo" rev-parse --verify --quiet "$branch" >/dev/null; then
+    printf '%s\n' "$branch"
+    return 0
+  fi
+  return 1
+}
+
+storyloop_create_learn_worktree() {
+  local repo="$1" worktree="$2" branch="$3" start_ref="$4"
+  [ -e "$worktree" ] && return 0
+  mkdir -p "$(dirname "$worktree")"
+  if storyloop_branch_exists "$repo" "$branch"; then
+    git -C "$repo" worktree add "$worktree" "$branch"
+  else
+    git -C "$repo" worktree add -b "$branch" "$worktree" "$start_ref"
+  fi
+}
+
 storyloop_commit_all() {
   local cwd="$1" message="$2"
   git -C "$cwd" add -A
   if [ -z "$(git -C "$cwd" status --porcelain)" ]; then
+    return 1
+  fi
+  git -C "$cwd" commit -m "$message"
+  return 0
+}
+
+storyloop_commit_crew() {
+  local cwd="$1" message="$2"
+  [ -d "$cwd/.story-loop.crew" ] || return 1
+  git -C "$cwd" add -- .story-loop.crew
+  if git -C "$cwd" diff --cached --quiet -- .story-loop.crew; then
     return 1
   fi
   git -C "$cwd" commit -m "$message"
@@ -555,6 +640,48 @@ def parse_pr(obj):
     return obj
 
 
+def parse_learn(obj):
+    if not isinstance(obj, dict):
+        raise ValueError("report is not an object")
+    for key in ("storyId", "verdict", "lessons"):
+        if key not in obj:
+            raise ValueError(f"missing {key}")
+    if obj["verdict"] not in ("PROPOSE", "NONE"):
+        raise ValueError("invalid learn verdict")
+    lessons = obj["lessons"]
+    if not isinstance(lessons, list):
+        raise ValueError("lessons must be an array")
+    if obj["verdict"] == "NONE" and lessons:
+        raise ValueError("NONE cannot include lessons")
+    if obj["verdict"] == "PROPOSE" and not lessons:
+        raise ValueError("PROPOSE requires at least one lesson")
+    allowed_roles = ("shared", "swe", "qe", "pr", "ci", "learn")
+    counts = {}
+    for lesson in lessons:
+        if not isinstance(lesson, dict):
+            raise ValueError("each lesson must be an object")
+        for req in ("role", "rule", "evidence", "target"):
+            if req not in lesson or not str(lesson.get(req) or "").strip():
+                raise ValueError(f"lesson missing {req}")
+        role = lesson["role"]
+        if role not in allowed_roles:
+            raise ValueError("invalid lesson role")
+        target = str(lesson["target"]).replace("\\", "/")
+        if target.startswith("/") or ".." in Path(target).parts:
+            raise ValueError("lesson target must stay inside .story-loop.crew/")
+        if not target.startswith(".story-loop.crew/"):
+            raise ValueError("lesson target must stay inside .story-loop.crew/")
+        if target != f".story-loop.crew/{role}.md":
+            raise ValueError(f"lesson target must be .story-loop.crew/{role}.md")
+        counts[role] = counts.get(role, 0) + 1
+        if counts[role] > 2:
+            raise ValueError("at most two lessons per role")
+        lesson["target"] = target
+        lesson["rule"] = str(lesson["rule"]).strip()
+        lesson["evidence"] = str(lesson["evidence"]).strip()
+    return obj
+
+
 def parse_ci(obj):
     if not isinstance(obj, dict):
         raise ValueError("report is not an object")
@@ -643,6 +770,15 @@ def cmd_parse_ci(path):
     dump({"report": report, "defects": ci_failures_as_defects(report)})
 
 
+def cmd_parse_learn(path):
+    text = Path(path).read_text(encoding="utf-8")
+    try:
+        report = parse_learn(extract_json(text))
+    except (ValueError, json.JSONDecodeError) as e:
+        die(str(e))
+    dump(report)
+
+
 def cmd_get(path, dotted):
     obj = load_json_file(path)
     cur = obj
@@ -690,6 +826,7 @@ COMMANDS = {
     "parse_qe": lambda: cmd_parse_qe(sys.argv[2]),
     "parse_pr": lambda: cmd_parse_pr(sys.argv[2]),
     "parse_ci": lambda: cmd_parse_ci(sys.argv[2]),
+    "parse_learn": lambda: cmd_parse_learn(sys.argv[2]),
     "get": lambda: cmd_get(sys.argv[2], sys.argv[3]),
     "merge_state": lambda: cmd_merge_state(sys.argv[2], sys.argv[3]),
     "merge_state_file": lambda: cmd_merge_state_file(sys.argv[2], sys.argv[3]),

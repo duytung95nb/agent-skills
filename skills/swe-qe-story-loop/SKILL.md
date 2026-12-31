@@ -1,6 +1,6 @@
 ---
 name: swe-qe-story-loop
-description: Implement a user story with a software-engineer agent, verify it with a fresh quality-engineer agent, send defects back until QE passes, then open a GitHub pull request with a dedicated agent, check CI with a dedicated agent, fix CI failures, merge it, and remove the worktree. If QE still fails at the round limit, open the PR anyway, list remaining defects, still check CI, and do not merge. Use when the user says "implement US-07 with QE", "run the SWE/QE loop", "have a QE agent verify the story", "verify this story's implementation", or wants an engineer agent's work checked, fixed, and raised as a PR automatically.
+description: Implement a user story with a software-engineer agent, verify it with a fresh quality-engineer agent, send defects back until QE passes, then open a GitHub pull request with a dedicated agent, check CI with a dedicated agent, fix CI failures, merge it, and remove the worktree. If QE still fails at the round limit, open the PR anyway, list remaining defects, still check CI, and do not merge. After a finished feature run, a lesson agent may propose reusable crew lessons and open a separate pull request into the default branch. Use when the user says "implement US-07 with QE", "run the SWE/QE loop", "have a QE agent verify the story", "verify this story's implementation", or wants an engineer agent's work checked, fixed, and raised as a PR automatically.
 ---
 
 # SWE / QE Story Loop
@@ -12,12 +12,15 @@ You (this chat) are the orchestrator. Bash scripts do keys, preflight, isolation
 - Defects go back to the same SWE agent. The loop ends on PASS, a gate, or the round limit.
 - **PR** is a new Task agent after QE PASS, and also after the round limit if QE still failed. It follows `raise-github-pull-request`. Default model: `gemini-3-flash`. At the round limit, the PR body lists every remaining defect. Do not mark the story Done in that case.
 - **CI** is a new Task agent after the pull request. It is read-only, waits until every check finishes, and returns a JSON report. CI failures go back to the same SWE agent. After a QE PASS, QE runs again on the CI fix before merge.
+- **LEARN** is a new Task agent after the feature loop. It proposes reusable lessons from the run, then a second LEARN agent opens a lesson pull request into the default branch. Do not merge that pull request.
 
 The story file is the oracle. QE checks its "Done when" list, standing constraints in the configured context files, and the definition of done. Deterministic checks (secrets, forbidden patterns, empty diff) run before each QE round at no token cost.
 
+The crew roster is the source of truth for each role. The driver reads [crew/roster.yaml](crew/roster.yaml) for model, session (`resume` or `fresh`), and writes (`true`, `false`, `git-only`, or `crew-only`). Each spin injects [crew/shared.md](crew/shared.md) and that role's card ([crew/swe.md](crew/swe.md), [crew/qe.md](crew/qe.md), [crew/pr.md](crew/pr.md), [crew/ci.md](crew/ci.md), [crew/learn.md](crew/learn.md)). An asset repo may extend those cards from committed `.story-loop.crew/` files. Put a skill-wide lesson on the skill card; put a repo lesson on the asset extension.
+
 ## How It Works
 
-1. **Keys** (no tokens). `check-keys.sh` confirms `GH_TOKEN` unless `--no-pr`. It prints presence and source only. Cursor auth is this chat; no `CURSOR_API_KEY` is required. Do not put tokens in Task prompts.
+1. **Keys** (no tokens). `check-keys.sh` confirms `GH_TOKEN` unless `--no-pr`. `--learn` with `--no-pr` still needs `GH_TOKEN`. It prints presence and source only. Cursor auth is this chat; no `CURSOR_API_KEY` is required. Do not put tokens in Task prompts.
 2. **Preflight** (no tokens). Resolve the story, check status, open gates, "needs no code", and that dependencies are Done. Refuse otherwise.
 3. **Isolate.** Create a git worktree on `story/<id>` beside the repo (`<repo>.worktrees/<id>`). `--in-place` uses the current checkout.
 4. **Implement.** The driver prints `"action":"spin"` for SWE. You start that agent with Task in this chat and watch it until it returns. SWE implements the story, writes unit tests, and does not finish until those tests pass. Later fixes **resume** that agent id. If the agent hangs or loops, stop it, resume it with the hang report, and retry.
@@ -30,6 +33,7 @@ The story file is the oracle. QE checks its "Done when" list, standing constrain
 11. **CI fix.** On FAIL, the driver turns each failed check into a blocker defect and resumes the same SWE agent. SWE does not commit or push. The driver commits, the PR agent pushes, and CI is checked again. After a QE PASS, QE verifies the new commit before merge. CI fix rounds are capped by `--max-rounds`.
 12. **Merge and clean up** (no tokens, QE PASS and CI PASS only). The driver confirms every CI check still passes and GitHub reports the branch mergeable, merges the pull request (squash unless `--merge-method`), then removes the worktree and the local story branch. Skip with `--no-merge`.
 13. **Round limit.** If QE still fails at `--max-rounds`, skip finalize (do not mark Done), commit the work, and start the PR agent with remaining defects in the prompt. That agent must list every defect in the PR body. CI is still checked and fixed. This PR is never merged.
+14. **Lessons.** After a successful merge, or after a round-limit publish, the driver creates a worktree on `crew/lessons-<id>` from the default branch and starts LEARN. LEARN returns a lesson JSON report. `NONE` skips the lesson pull request. `PROPOSE` appends accepted bullets to `.story-loop.crew/<role>.md` and opens a pull request into the default branch. Skip with `--no-learn`. `--no-pr` also skips learn unless `--learn` is set and `GH_TOKEN` is present. The lesson pull request is never merged.
 
 State and QE reports live in `<repo>/.story-loop/runs/<id>/` (added to `.git/info/exclude`, never committed).
 
@@ -48,9 +52,11 @@ Python 3 is required (JSON only). There is no Node or npm step. Opening a PR nee
 - `<story-file-or-id>` - path to the story markdown, or an id like `US-07` when `storiesDir` is set in the config
 
 **Options:**
-- `--dry-run` - preflight and print SWE, QE, PR, and CI prompts; starts no agents
+- `--dry-run` - preflight and print SWE, QE, PR, CI, and LEARN prompts, including any asset crew extensions; starts no agents
 - `--max-rounds <n>` - QE rounds before publishing with remaining defects, and CI fix rounds after a PR (default 3)
-- `--model <id>`, `--swe-model <id>`, `--qe-model <id>`, `--pr-model <id>`, `--ci-model <id>` - engineer defaults to `grok-4.7-high`, quality engineer to `cursor-grok-4.6-high`, PR agent to `gemini-3-flash`, CI agent to `cursor-grok-4.6-high`. `--model` or `$STORY_LOOP_MODEL` sets SWE and QE only. These flags and variables override `model` in the agents YAML. The id must be one the Task tool accepts
+- `--model <id>`, `--swe-model <id>`, `--qe-model <id>`, `--pr-model <id>`, `--ci-model <id>`, `--learn-model <id>` - defaults come from [crew/roster.yaml](crew/roster.yaml). `--model` or `$STORY_LOOP_MODEL` sets SWE and QE only. These flags and variables override `model` in the agents YAML, which overrides the roster. The id must be one the Task tool accepts
+- `--learn` - run LEARN even when the default would skip it. With `--no-pr`, this also requires `GH_TOKEN`
+- `--no-learn` - skip LEARN and the lesson pull request
 - `--qe-only` - skip implementation; verify existing work
 - `--resume` - continue an interrupted, gated, or exhausted run
 - `--in-place`, `--allow-dirty`, `--base <sha>`, `--no-commit`, `--no-pr`
@@ -74,7 +80,7 @@ Python 3 is required (JSON only). There is no Node or npm step. Opening a PR nee
 bash <skill-dir>/scripts/check-keys.sh
 ```
 
-Add `--no-pr` when the loop will use `--no-pr`. The command prints JSON and nothing else. A present key looks like `"githubToken": {"ok": true, "name": "GH_TOKEN", "source": "environment"}`. Exit 0 means every required key is set. Exit 1 means `GH_TOKEN` is missing.
+Add `--no-pr` when the loop will use `--no-pr` and will not use `--learn`. The command prints JSON and nothing else. A present key looks like `"githubToken": {"ok": true, "name": "GH_TOKEN", "source": "environment"}`. Exit 0 means every required key is set. Exit 1 means `GH_TOKEN` is missing.
 
 - When `"ok": true`, start the loop. Do not ask the user to set, confirm, or paste a key.
 - When missing, stop. Name `GH_TOKEN`. The user exports it or adds it to `.env` outside this chat. Do not ask them to paste the value here.
@@ -90,7 +96,7 @@ When `action` is `spin`, start a Task subagent **in this session**:
 - `environment`: `local` (never cloud)
 - `run_in_background`: `true` when JSON `watch` is true; otherwise `false`
 - `model`: the JSON `model`
-- `resume`: the JSON `resume` string when it is not null (SWE fixes/finalize/CI fix, QE/PR/CI reformat, hang recovery). Omit it for a new QE round, the PR agent, and a new CI round
+- `resume`: the JSON `resume` string when it is not null. The roster `session` field decides this: `resume` keeps the same Task agent, `fresh` starts a new one. Reformat and hang recovery still resume the agent that just ran. Omit `resume` when it is null
 - `prompt`: the **full** contents of `promptFile` (Read the file; do not paraphrase)
 - `description`: the JSON `label`
 
@@ -137,24 +143,40 @@ bash scripts/run-story-loop.sh US-07 --resume --max-rounds 5
 
 ## Setup per repository
 
-The runner works with no config, using only the story's "Done when" section. For standing constraints, copy a config to `<repo>/.story-loop.json`. For the social-channel-building-tool repository use `examples/social-channel-building-tool.story-loop.json`. Config fields, the QE report schema, and how to adapt it are in [reference.md](reference.md).
+The runner works with no config, using only the story's "Done when" section. For standing constraints, copy a config to `<repo>/.story-loop.json`. For the social-channel-building-tool repository use `examples/social-channel-building-tool.story-loop.json`. To extend crew cards, copy [examples/story-loop.crew/shared.md](examples/story-loop.crew/shared.md), [swe.md](examples/story-loop.crew/swe.md), [qe.md](examples/story-loop.crew/qe.md), [pr.md](examples/story-loop.crew/pr.md), [ci.md](examples/story-loop.crew/ci.md), and [learn.md](examples/story-loop.crew/learn.md) to `<repo>/.story-loop.crew/` and commit them. Config fields, crew overlays, the QE report schema, and the learn report schema are in [reference.md](reference.md).
 
 Install `raise-github-pull-request` next to this skill so the PR agent can use its token scripts. Without it, the PR agent still runs and uses `gh` with `GH_TOKEN` loaded from `.env`.
 
+## Crew roster and cards
+
+Every run loads [crew/roster.yaml](crew/roster.yaml). That file sets each role's model, whether the Task agent is resumed or started fresh, whether it may write, which JSON report it returns, and which card is injected into the prompt.
+
+```yaml
+crew:
+  qe:
+    model: cursor-grok-4.6-high
+    session: fresh
+    writes: false
+    report: qe
+    card: crew/qe.md
+```
+
+Edit the roster when the driver should start a role differently. Edit the skill role card when every repo should follow a new lesson. Edit `<repo>/.story-loop.crew/<role>.md` when only that asset repo should follow it. A present extension file extends the skill card; it does not replace it. Missing files are allowed. `--dry-run` prints the resolved models, session, writes, skill cards, and any asset extensions.
+
 ## Configure each agent
 
-To set the model, persona, or extra instructions per agent, copy [examples/story-loop.agents.yaml](examples/story-loop.agents.yaml) to `<repo>/.story-loop.agents.yaml`. Roles are `swe`, `qe`, `pr`, and `ci`; every field is optional.
+To override a model, persona, or extra instructions for one repository, copy [examples/story-loop.agents.yaml](examples/story-loop.agents.yaml) to `<repo>/.story-loop.agents.yaml`. Roles are `swe`, `qe`, `pr`, `ci`, and `learn`; every field is optional. The overlay cannot change `session` or `writes`; those stay on the roster.
 
 ```yaml
 agents:
   qe:
     model: cursor-grok-4.6-high
-    persona: You are a skeptical quality engineer.
+    persona: You are a pragmatic quality engineer.
     instructions:
       - Try empty and malformed input.
 ```
 
-Fields and limits are in [reference.md](reference.md). Check the result with `--dry-run`, which prints the chosen models and prompts.
+Fields and limits are in [reference.md](reference.md).
 
 ## Output
 
@@ -195,9 +217,10 @@ When the driver ends, report:
 2. Round count and, per round, the QE verdict and blocking defects.
 3. Any `unverifiable` criteria with the reason.
 4. Whether CI passed, and any remaining CI failures from `.story-loop/runs/<id>/ci-round-N.json`. Whether it was merged and the worktree removed (`merged`, `merge.json`). The pull request URL (from `[PR]` or `.story-loop/runs/<id>/pr.json`). If `--no-pr`, say where the work is: branch `story/<id>` and the worktree path, with `git diff <base>..story/<id>` to review.
-5. For exit 3, the gate id and what the user must decide. For exit 2, whether QE or CI tampered, the PR failed, or a Task agent stayed hung after the hang retries, and the options: raise `--max-rounds` and `--resume`, fix by hand then `--qe-only`, `--resume` to retry the PR or CI check, or stop. If a hang stopped the run, name the last command and the hang report under `.story-loop/runs/<id>/`.
+5. The LEARN verdict, and the lesson pull request URL if one was opened. Say that a person reviews that pull request. Never merge it.
+6. For exit 3, the gate id and what the user must decide. For exit 2, whether QE or CI tampered, the PR failed, LEARN edited files outside `.story-loop.crew/`, or a Task agent stayed hung after the hang retries, and the options: raise `--max-rounds` and `--resume`, fix by hand then `--qe-only`, `--resume` to retry the PR, CI check, or lesson step, or stop. If a hang stopped the run, name the last command and the hang report under `.story-loop/runs/<id>/`.
 
-Link each subagent as `[SWE](id)`, `[QE](id)`, `[PR](id)`, `[CI](id)` using the Task agent ids. Do not merge or delete the worktree yourself; only the driver does that. The PR agent pushes the story branch; do not push a second time yourself.
+Link each subagent as `[SWE](id)`, `[QE](id)`, `[PR](id)`, `[CI](id)`, `[LEARN](id)` using the Task agent ids. Do not merge or delete the worktree yourself; only the driver does that. The PR agent pushes the story branch; do not push a second time yourself. Do not merge the lesson pull request.
 
 ## Rules for the agent running this skill
 
@@ -208,6 +231,7 @@ Link each subagent as `[SWE](id)`, `[QE](id)`, `[PR](id)`, `[CI](id)` using the 
 - If preflight refuses the story, report the reasons. Do not use `--in-place` or edit the story to get around a gate.
 - Do not open the pull request yourself. Start the PR Task agent when the driver asks. Use `--no-pr` only when the user asked not to publish.
 - Do not check or fix CI yourself. Start the CI Task agent when the driver asks. CI failures go back to SWE through the driver.
+- Do not extract lessons or open the lesson pull request yourself. Start the LEARN Task agent when the driver asks. Do not merge the lesson pull request. Do not write lessons onto `story/<id>`.
 - Run `check-keys.sh` before the loop. If it reports `GH_TOKEN` present, do not ask the user about it. If it reports missing, name the variable and stop. Never print, repeat, or request a key value.
 
 ## Troubleshooting
@@ -219,6 +243,9 @@ Link each subagent as `[SWE](id)`, `[QE](id)`, `[PR](id)`, `[CI](id)` using the 
 - **`QE gave no valid report`**: the raw reply is saved as `qe-round-N.raw.txt`.
 - **`PR agent gave no valid report`**: the raw reply is saved as `pr.raw.txt`.
 - **`CI agent gave no valid report`**: the raw reply is saved as `ci-round-N.raw.txt`.
+- **`LEARN agent gave no valid report`**: the raw reply is saved as `learn.raw.txt`.
+- **`learn worktree changed paths outside .story-loop.crew/`**: LEARN or the lesson publish step edited product files. Inspect the lesson worktree, undo, and `--resume`.
+- **`another lesson pull request is already open`**: review or close that pull request, then `--resume`. Do not force-push.
 - **`CI round N changed tracked files`**: the CI agent broke its read-only rule. Inspect `git diff`, undo, and `--resume`.
 - **`CI still failing after N fix round(s)`**: raise `--max-rounds` and `--resume`, or fix the branch by hand and `--resume`.
 - **Tests inside the worktree fail on missing modules**: the worktree has no `node_modules`. The SWE installs dependencies as part of its work; if QE reports missing tooling, add the install command to `verifyCommands`.

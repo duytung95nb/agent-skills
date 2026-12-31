@@ -1,6 +1,7 @@
 # Copy to <repo>/.story-loop.agents.yaml and commit it.
-# Every role and every field is optional.
+# This file overlays the skill crew roster. Every role and every field is optional.
 # model must be an id the Task tool accepts.
+# session and writes stay on crew/roster.yaml; this overlay cannot change them.
 
 agents:
   swe:
@@ -32,3 +33,10 @@ agents:
     persona: You wait for every pull request check, then report the real CI result.
     instructions:
       - Quote the failing assertion from the CI log, not a guess.
+
+  learn:
+    model: cursor-grok-4.6-high
+    persona: You extract reusable lessons from a finished story run.
+    instructions:
+      - Propose at most two lessons per role.
+      - Reject one-off defects, duplicates, and vague advice.

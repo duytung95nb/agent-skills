@@ -6,7 +6,7 @@
 #   watch-agent.sh --workdir <dir> --run-dir <dir> [options]
 #
 # Options:
-#   --role SWE|QE|PR|CI
+#   --role SWE|QE|PR|CI|LEARN
 #   --agent-id <id>
 #   --transcript <path>
 #   --terminals-dir <dir>

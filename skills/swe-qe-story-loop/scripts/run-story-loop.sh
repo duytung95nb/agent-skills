@@ -1,6 +1,6 @@
 #!/bin/bash
-# SWE / QE / PR / CI driver. Deterministic work only: keys, preflight, worktree,
-# prompts, static checks, report parse, merge, cleanup. Does not start agents.
+# SWE / QE / PR / CI / LEARN driver. Deterministic work only: keys, preflight, worktree,
+# prompts, static checks, report parse, merge, cleanup, lesson PR. Does not start agents.
 #
 # This session's parent agent reads the JSON on stdout and starts each agent
 # with the Task tool (local, this chat). Then it re-runs this script with
@@ -10,6 +10,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SKILL_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck disable=SC1091
 . "$SCRIPT_DIR/lib.sh"
 # shellcheck disable=SC1091
@@ -26,18 +27,21 @@ EXIT_MERGE=5
 
 HELP='Usage: run-story-loop.sh <story-file-or-id> [options]
 
-Drives a software-engineer, quality-engineer, pull-request, and CI-check loop.
+Drives a software-engineer, quality-engineer, pull-request, CI-check, and lesson loop.
 This script never starts agents. The parent Cursor chat starts each one
 with the Task tool using the JSON on stdout, then re-runs this script
 with --agent-reply <file> --agent-id <id>.
 
 Options:
   --max-rounds <n>      QE rounds before giving up (default: config or 3)
-  --model <id>          Model for SWE and QE (does not change the PR or CI agent)
-  --swe-model <id>      Engineer model (default: grok-4.7-high)
-  --qe-model <id>       Quality-engineer model (default: cursor-grok-4.6-high)
-  --pr-model <id>       Pull-request agent model (default: gemini-3-flash)
-  --ci-model <id>       CI-check agent model (default: cursor-grok-4.6-high)
+  --model <id>          Model for SWE and QE (does not change the PR, CI, or LEARN agent)
+  --swe-model <id>      Engineer model (default: crew/roster.yaml)
+  --qe-model <id>       Quality-engineer model (default: crew/roster.yaml)
+  --pr-model <id>       Pull-request agent model (default: crew/roster.yaml)
+  --ci-model <id>       CI-check agent model (default: crew/roster.yaml)
+  --learn-model <id>    Lesson agent model (default: crew/roster.yaml)
+  --learn               Run the lesson agent even when the default would skip it
+  --no-learn            Skip the lesson agent and the lesson pull request
   --qe-only             Skip implementation; verify the current work, fix on failure
   --resume              Continue an interrupted or stopped run from .story-loop state
   --in-place            Work in this checkout instead of a git worktree
@@ -71,6 +75,9 @@ starts a CI agent that waits until every check finishes. CI failures go back to
 SWE. After a QE PASS and green CI the loop merges the pull request and removes
 the worktree. When QE still fails at --max-rounds, the loop opens a PR that
 lists remaining defects instead of stopping, still checks CI, and never merges.
+After a successful merge, or after a round-limit publish, a LEARN agent may
+propose lessons and open a separate pull request into the default branch.
+The lesson pull request is never merged by this loop.
 '
 
 MAX_ROUNDS=""
@@ -79,6 +86,9 @@ SWE_MODEL=""
 QE_MODEL=""
 PR_MODEL=""
 CI_MODEL=""
+LEARN_MODEL=""
+LEARN_FLAG=0
+NO_LEARN=0
 QE_ONLY=0
 RESUME=0
 IN_PLACE=0
@@ -112,6 +122,9 @@ while [ "$#" -gt 0 ]; do
     --qe-model) QE_MODEL="${2:-}"; shift 2 ;;
     --pr-model) PR_MODEL="${2:-}"; shift 2 ;;
     --ci-model) CI_MODEL="${2:-}"; shift 2 ;;
+    --learn-model) LEARN_MODEL="${2:-}"; shift 2 ;;
+    --learn) LEARN_FLAG=1; shift ;;
+    --no-learn) NO_LEARN=1; shift ;;
     --qe-only) QE_ONLY=1; shift ;;
     --resume) RESUME=1; shift ;;
     --in-place) IN_PLACE=1; shift ;;
@@ -164,6 +177,9 @@ fi
 if [ -n "$AGENT_REPLY" ] && [ -n "$AGENT_HUNG" ]; then
   storyloop_die "pass either --agent-reply or --agent-hung, not both"
 fi
+if [ "$LEARN_FLAG" = 1 ] && [ "$NO_LEARN" = 1 ]; then
+  storyloop_die "pass either --learn or --no-learn, not both"
+fi
 
 case "$MERGE_METHOD" in
   squash|merge|rebase) ;;
@@ -186,6 +202,8 @@ done
 START_DIR="$(pwd)"
 REPO_ROOT="$(git -C "$START_DIR" rev-parse --show-toplevel 2>/dev/null || true)"
 [ -n "$REPO_ROOT" ] || REPO_ROOT="$START_DIR"
+ASSET_ROOT="$(storyloop_main_checkout "$START_DIR")"
+[ -n "$ASSET_ROOT" ] || ASSET_ROOT="$REPO_ROOT"
 
 if [ -z "$CONFIG_PATH" ]; then
   CONFIG_PATH="$REPO_ROOT/.story-loop.json"
@@ -211,7 +229,8 @@ elif [ ! -f "$AGENTS_PATH" ]; then
   storyloop_die "cannot read agents file $AGENTS_PATH"
 fi
 python3 "$SCRIPT_DIR/agents.py" merge "$CONFIG_JSON" "$AGENTS_PATH" > "$TMP/merged.json"
-mv "$TMP/merged.json" "$CONFIG_JSON"
+python3 "$SCRIPT_DIR/crew.py" attach "$TMP/merged.json" "$SKILL_DIR" > "$TMP/crew.json"
+mv "$TMP/crew.json" "$CONFIG_JSON"
 
 STORY_JSON="$TMP/story.json"
 storyloop_py resolve_story "$REPO_ROOT" "$STORY_ARG" "$CONFIG_JSON" > "$STORY_JSON"
@@ -256,17 +275,25 @@ SHARED_MODEL="${MODEL:-${STORY_LOOP_MODEL:-}}"
 SWE_MODEL="${SWE_MODEL:-$SHARED_MODEL}"
 QE_MODEL="${QE_MODEL:-$SHARED_MODEL}"
 PR_MODEL="${PR_MODEL:-${STORY_LOOP_PR_MODEL:-}}"
+crew_field() {
+  python3 "$SCRIPT_DIR/crew.py" field "$CONFIG_JSON" "$1" "$2"
+}
+
 [ -n "$SWE_MODEL" ] || SWE_MODEL="$(storyloop_json_get "$CONFIG_JSON" agents.swe.model)"
 [ -n "$QE_MODEL" ] || QE_MODEL="$(storyloop_json_get "$CONFIG_JSON" agents.qe.model)"
 [ -n "$PR_MODEL" ] || PR_MODEL="$(storyloop_json_get "$CONFIG_JSON" agents.pr.model)"
 [ -n "$CI_MODEL" ] || CI_MODEL="$(storyloop_json_get "$CONFIG_JSON" agents.ci.model)"
-SWE_MODEL="${SWE_MODEL:-grok-4.7-high}"
-QE_MODEL="${QE_MODEL:-cursor-grok-4.6-high}"
-PR_MODEL="${PR_MODEL:-gemini-3-flash}"
-CI_MODEL="${CI_MODEL:-cursor-grok-4.6-high}"
+[ -n "$LEARN_MODEL" ] || LEARN_MODEL="$(storyloop_json_get "$CONFIG_JSON" agents.learn.model)"
+[ -n "$SWE_MODEL" ] || SWE_MODEL="$(crew_field swe model)"
+[ -n "$QE_MODEL" ] || QE_MODEL="$(crew_field qe model)"
+[ -n "$PR_MODEL" ] || PR_MODEL="$(crew_field pr model)"
+[ -n "$CI_MODEL" ] || CI_MODEL="$(crew_field ci model)"
+[ -n "$LEARN_MODEL" ] || LEARN_MODEL="$(crew_field learn model)"
 
 check_keys_args=()
-[ "$RAISE_PR" = 0 ] && check_keys_args+=(--no-pr)
+if [ "$RAISE_PR" = 0 ] && { [ "$LEARN_FLAG" != 1 ] || [ "$NO_LEARN" = 1 ]; }; then
+  check_keys_args+=(--no-pr)
+fi
 check_keys_args+=(--repo "$REPO_ROOT")
 KEYS_JSON="$TMP/keys.json"
 set +e
@@ -276,7 +303,7 @@ set -e
 GH_OK="$(storyloop_json_get "$KEYS_JSON" githubToken.ok)"
 GH_NAME="$(storyloop_json_get "$KEYS_JSON" githubToken.name)"
 GH_SOURCE="$(storyloop_json_get "$KEYS_JSON" githubToken.source)"
-if [ "$RAISE_PR" = 1 ]; then
+if [ "$RAISE_PR" = 1 ] || { [ "$LEARN_FLAG" = 1 ] && [ "$NO_LEARN" != 1 ]; }; then
   if [ "$GH_OK" = "true" ]; then
     storyloop_log "[Keys] ${GH_NAME:-GH_TOKEN} ok ($GH_SOURCE)"
   else
@@ -291,7 +318,13 @@ fi
 PR_SKILL="$(storyloop_pr_skill_dir "$SCRIPT_DIR" || true)"
 
 if [ "$DRY_RUN" = 1 ]; then
-  echo "Models: SWE=$SWE_MODEL QE=$QE_MODEL PR=$PR_MODEL CI=$CI_MODEL"
+  echo "Models: SWE=$SWE_MODEL QE=$QE_MODEL PR=$PR_MODEL CI=$CI_MODEL LEARN=$LEARN_MODEL"
+  echo "Crew: SWE session=$(crew_field swe session) writes=$(crew_field swe writes); QE session=$(crew_field qe session) writes=$(crew_field qe writes); PR session=$(crew_field pr session) writes=$(crew_field pr writes); CI session=$(crew_field ci session) writes=$(crew_field ci writes); LEARN session=$(crew_field learn session) writes=$(crew_field learn writes)"
+  if [ -d "$ASSET_ROOT/.story-loop.crew" ]; then
+    echo "Asset crew extensions: $ASSET_ROOT/.story-loop.crew"
+  else
+    echo "Asset crew extensions: none"
+  fi
   echo "Watch: interval=${WATCH_INTERVAL}s stall=${STALL_TIMEOUT}s command=${COMMAND_TIMEOUT}s hangRetries=$MAX_HANG_RETRIES watch=$([ "$NO_WATCH" = 1 ] && echo off || echo on)"
   echo "=== SWE implement prompt ==="
   storyloop_swe_implement_prompt "<workdir>" "$STORY_ID" "$STORY_FILE" "$CONFIG_JSON"
@@ -305,6 +338,9 @@ if [ "$DRY_RUN" = 1 ]; then
   echo
   echo "=== CI prompt (after the pull request) ==="
   storyloop_ci_prompt "<workdir>" "$STORY_ID" "$STORY_FILE" "https://github.com/owner/repo/pull/N" "story/$STORY_ID" "$MERGE_TIMEOUT" "$CONFIG_JSON" 1 "$PR_SKILL"
+  echo
+  echo "=== LEARN prompt (after the feature loop) ==="
+  storyloop_learn_prompt "<learn-workdir>" "$STORY_ID" "<repo>/.story-loop/runs/$STORY_ID" "$CONFIG_JSON"
   if [ "$PROBLEM_COUNT" != 0 ]; then
     exit "$EXIT_PREFLIGHT"
   fi
@@ -332,6 +368,11 @@ CI_ROUND=0
 CI_TRACKED=""
 CI_FIX_ROUND=0
 HANG_RETRIES=0
+LEARN_WORKDIR=""
+LEARN_BRANCH=""
+LEARN_BASE=""
+LEARN_BASE_SHA=""
+LESSON_PR_URL=""
 
 load_state_vars() {
   WORKDIR="$(storyloop_json_get "$STATE_PATH" workdir)"
@@ -348,10 +389,27 @@ load_state_vars() {
   CI_TRACKED="$(storyloop_json_get "$STATE_PATH" ciTracked)"
   CI_FIX_ROUND="$(storyloop_json_get "$STATE_PATH" ciFixRound)"
   HANG_RETRIES="$(storyloop_json_get "$STATE_PATH" hangRetries)"
+  LEARN_WORKDIR="$(storyloop_json_get "$STATE_PATH" learnWorkdir)"
+  LEARN_BRANCH="$(storyloop_json_get "$STATE_PATH" learnBranch)"
+  LEARN_BASE="$(storyloop_json_get "$STATE_PATH" learnBase)"
+  LEARN_BASE_SHA="$(storyloop_json_get "$STATE_PATH" learnBaseSha)"
+  LESSON_PR_URL="$(storyloop_json_get "$STATE_PATH" lessonPrUrl)"
   [ -n "$ROUND" ] || ROUND=0
   [ -n "$CI_ROUND" ] || CI_ROUND=0
   [ -n "$CI_FIX_ROUND" ] || CI_FIX_ROUND=0
   [ -n "$HANG_RETRIES" ] || HANG_RETRIES=0
+}
+
+active_workdir() {
+  case "$PHASE" in
+    learning|raising-lesson-pr)
+      if [ -n "$LEARN_WORKDIR" ]; then
+        printf '%s' "$LEARN_WORKDIR"
+        return
+      fi
+      ;;
+  esac
+  printf '%s' "$WORKDIR"
 }
 
 save_patch() {
@@ -383,17 +441,25 @@ emit_done() {
     storyloop_log "[DONE] $STORY_ID did not pass QE after $ROUND round(s); published with remaining defects"
   fi
   [ -n "$PR_URL" ] && storyloop_log "  pull request: $PR_URL"
-  local merged
+  local merged lesson_url lesson_verdict
   merged="$(storyloop_json_get "$STATE_PATH" merged)"
+  lesson_url="$(storyloop_json_get "$STATE_PATH" lessonPrUrl)"
+  lesson_verdict="$(storyloop_json_get "$STATE_PATH" lessonVerdict)"
   if [ "$merged" = "true" ]; then
     storyloop_log "  merged; run git pull on the base branch before the next story"
   elif [ -n "$BRANCH" ]; then
     storyloop_log "  review: git diff ${BASE_SHA:0:7}..$BRANCH"
     storyloop_log "  cleanup: git worktree remove $WORKDIR"
   fi
-  python3 - "$STORY_ID" "$ROUND" "$PR_URL" "$BRANCH" "$WORKDIR" "$BASE_SHA" "$qe_passed" "$remaining" "$merged" <<'PY'
+  if [ -n "$lesson_url" ]; then
+    storyloop_log "  lesson pull request: $lesson_url"
+    storyloop_log "  a person reviews the lesson pull request; this loop does not merge it"
+  elif [ "$lesson_verdict" = "NONE" ]; then
+    storyloop_log "  no reusable lessons; skipped the lesson pull request"
+  fi
+  python3 - "$STORY_ID" "$ROUND" "$PR_URL" "$BRANCH" "$WORKDIR" "$BASE_SHA" "$qe_passed" "$remaining" "$merged" "$lesson_url" "$lesson_verdict" <<'PY'
 import json, os, sys
-story, round_, url, branch, workdir, base, qe_passed, defects_path, merged = sys.argv[1:10]
+story, round_, url, branch, workdir, base, qe_passed, defects_path, merged, lesson_url, lesson_verdict = sys.argv[1:12]
 defects = []
 if qe_passed != "true" and os.path.isfile(defects_path):
     defects = json.load(open(defects_path))
@@ -409,21 +475,47 @@ json.dump({
     "workdir": workdir,
     "baseSha": base,
     "remainingDefects": defects,
+    "lessonPrUrl": lesson_url or None,
+    "lessonVerdict": lesson_verdict or None,
 }, sys.stdout, indent=2)
 print()
 PY
   exit "$EXIT_PASS"
 }
 
+crew_role_key() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+spin_resume_for() {
+  local role_lc="$1" reformat="${2:-}"
+  if [ -n "$reformat" ]; then
+    printf '%s' "$LAST_AGENT_ID"
+    return
+  fi
+  if [ "$(crew_field "$role_lc" session)" = "resume" ] && [ "$role_lc" = "swe" ]; then
+    printf '%s' "$SWE_AGENT_ID"
+    return
+  fi
+  printf ''
+}
+
 emit_spin() {
   local label="$1" role="$2" model="$3" resume="${4:-}"
-  python3 - "$label" "$role" "$model" "$resume" "$RUN_DIR/prompt.txt" "$WORKDIR" "$RUN_DIR" "$STATE_PATH" \
+  local role_lc session writes
+  role_lc="$(crew_role_key "$role")"
+  session="$(crew_field "$role_lc" session)"
+  writes="$(crew_field "$role_lc" writes)"
+  local spin_dir
+  spin_dir="$(active_workdir)"
+  python3 - "$label" "$role" "$model" "$resume" "$RUN_DIR/prompt.txt" "$spin_dir" "$RUN_DIR" "$STATE_PATH" \
     "$NO_WATCH" "$WATCH_INTERVAL" "$STALL_TIMEOUT" "$COMMAND_TIMEOUT" "$MAX_HANG_RETRIES" \
-    "$SCRIPT_DIR/watch-agent.sh" "$SCRIPT_DIR/stop-hung.sh" "$MERGE_TIMEOUT" "$HANG_RETRIES" <<'PY'
+    "$SCRIPT_DIR/watch-agent.sh" "$SCRIPT_DIR/stop-hung.sh" "$MERGE_TIMEOUT" "$HANG_RETRIES" \
+    "$session" "$writes" <<'PY'
 import json, sys
 (label, role, model, resume, prompt, workdir, rundir, state,
  no_watch, watch_interval, stall_timeout, command_timeout, max_hang_retries,
- watch_script, stop_script, merge_timeout, hang_retries) = sys.argv[1:18]
+ watch_script, stop_script, merge_timeout, hang_retries, session, writes) = sys.argv[1:20]
 watch = no_watch != "1"
 json.dump({
     "action": "spin",
@@ -433,6 +525,8 @@ json.dump({
     "promptFile": prompt,
     "workdir": workdir,
     "resume": resume or None,
+    "session": session,
+    "writes": writes,
     "subagentType": "generalPurpose",
     "environment": "local",
     "runInBackground": watch,
@@ -452,7 +546,7 @@ print()
 PY
   storyloop_log "[$label] model=$model"
   [ -n "$resume" ] && storyloop_log "[$label] resume=$resume"
-  [ "$QUIET" = 1 ] || storyloop_log "[$label] prompt=$RUN_DIR/prompt.txt workdir=$WORKDIR"
+  [ "$QUIET" = 1 ] || storyloop_log "[$label] prompt=$RUN_DIR/prompt.txt workdir=$(active_workdir)"
   exit "$EXIT_PASS"
 }
 
@@ -462,6 +556,7 @@ role_for_awaiting() {
     QE:*) echo QE ;;
     PR:*) echo PR ;;
     CI:*) echo CI ;;
+    LEARN:*) echo LEARN ;;
     *) echo SWE ;;
   esac
 }
@@ -472,14 +567,22 @@ model_for_role() {
     QE) echo "$QE_MODEL" ;;
     PR) echo "$PR_MODEL" ;;
     CI) echo "$CI_MODEL" ;;
+    LEARN) echo "$LEARN_MODEL" ;;
     *) echo "$SWE_MODEL" ;;
   esac
 }
 
 resume_for_awaiting() {
   case "$1" in
-    SWE:*) echo "$SWE_AGENT_ID" ;;
-    QE:*:reformat|PR:reformat|CI:*:reformat) echo "$LAST_AGENT_ID" ;;
+    SWE:*) spin_resume_for swe ;;
+    QE:*:reformat) spin_resume_for qe reformat ;;
+    QE:*) spin_resume_for qe ;;
+    PR:reformat) spin_resume_for pr reformat ;;
+    PR:*) spin_resume_for pr ;;
+    CI:*:reformat) spin_resume_for ci reformat ;;
+    CI:*) spin_resume_for ci ;;
+    LEARN:*:reformat) spin_resume_for learn reformat ;;
+    LEARN:*) spin_resume_for learn ;;
     *) echo "" ;;
   esac
 }
@@ -503,7 +606,7 @@ PY
     cp "$RUN_DIR/prompt.txt" "$RUN_DIR/original-prompt.txt"
   fi
   role="$(role_for_awaiting "$label")"
-  storyloop_hang_recover_prompt "$WORKDIR" "$role" "$hang_copy" "$RUN_DIR/original-prompt.txt" > "$RUN_DIR/prompt.txt"
+  storyloop_hang_recover_prompt "$(active_workdir)" "$role" "$hang_copy" "$RUN_DIR/original-prompt.txt" > "$RUN_DIR/prompt.txt"
   save_patch "$(python3 - "$AGENT_ID" "$next" "$role" <<'PY'
 import json, sys
 agent, retries, role = sys.argv[1:4]
@@ -545,7 +648,7 @@ import json, sys
 print(json.dumps({"awaiting": sys.argv[1]}))
 PY
 )"
-  emit_spin "$label" "SWE" "$SWE_MODEL" "$SWE_AGENT_ID"
+  emit_spin "$label" "SWE" "$SWE_MODEL" "$(spin_resume_for swe)"
 }
 
 write_and_spin_qe() {
@@ -558,21 +661,23 @@ import json, sys
 print(json.dumps({"awaiting": "QE:round-%s:reformat" % sys.argv[1]}))
 PY
 )"
-    emit_spin "QE:round-$round:reformat" "QE" "$QE_MODEL" "$LAST_AGENT_ID"
+    emit_spin "QE:round-$round:reformat" "QE" "$QE_MODEL" "$(spin_resume_for qe reformat)"
   fi
   storyloop_py static_checks "$WORKDIR" "$BASE_SHA" "$CONFIG_JSON" > "$RUN_DIR/static-round-$round.json"
   local n
   n="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))))' "$RUN_DIR/static-round-$round.json")"
   storyloop_log "[Static] $n violation(s)"
-  local tracked
-  tracked="$(storyloop_fingerprint "$WORKDIR" | awk '{print $1}')"
+  local tracked=""
+  if [ "$(crew_field qe writes)" = "false" ]; then
+    tracked="$(storyloop_fingerprint "$WORKDIR" | awk '{print $1}')"
+  fi
   save_patch "$(python3 - "$tracked" "$round" <<'PY'
 import json, sys
 print(json.dumps({"qeTracked": sys.argv[1], "awaiting": "QE:round-%s" % sys.argv[2]}))
 PY
 )"
   storyloop_qe_prompt "$WORKDIR" "$STORY_ID" "$STORY_FILE" "$CONFIG_JSON" "$BASE_SHA" "$round" "$RUN_DIR/static-round-$round.json" > "$RUN_DIR/prompt.txt"
-  emit_spin "QE:round-$round" "QE" "$QE_MODEL" ""
+  emit_spin "QE:round-$round" "QE" "$QE_MODEL" "$(spin_resume_for qe)"
 }
 
 commit_story_work() {
@@ -594,7 +699,7 @@ enter_exhausted_publish() {
   if [ "$(storyloop_json_get "$STATE_PATH" raisePr)" = "true" ]; then
     save_patch '{"phase":"raising-pr","awaiting":""}'
   else
-    save_patch '{"phase":"done","awaiting":""}'
+    finish_feature_loop
   fi
   load_state_vars
 }
@@ -605,7 +710,7 @@ write_and_spin_pr() {
   if [ -n "$reformat" ]; then
     storyloop_pr_reformat_prompt "$WORKDIR" > "$RUN_DIR/prompt.txt"
     save_patch '{"awaiting":"PR:reformat"}'
-    emit_spin "PR:reformat" "PR" "$PR_MODEL" "$LAST_AGENT_ID"
+    emit_spin "PR:reformat" "PR" "$PR_MODEL" "$(spin_resume_for pr reformat)"
   fi
   if [ "$(storyloop_json_get "$STATE_PATH" qePassed)" = "false" ]; then
     storyloop_json_get "$STATE_PATH" pendingDefects > "$RUN_DIR/pending-defects.json"
@@ -613,7 +718,7 @@ write_and_spin_pr() {
   fi
   storyloop_pr_prompt "$WORKDIR" "$STORY_ID" "$STORY_FILE" "$BASE_SHA" "$BRANCH" "$PR_SKILL" "$defects" "$CONFIG_JSON" > "$RUN_DIR/prompt.txt"
   save_patch '{"awaiting":"PR:raise"}'
-  emit_spin "PR:raise" "PR" "$PR_MODEL" ""
+  emit_spin "PR:raise" "PR" "$PR_MODEL" "$(spin_resume_for pr)"
 }
 
 write_and_spin_ci() {
@@ -626,17 +731,187 @@ import json, sys
 print(json.dumps({"awaiting": "CI:round-%s:reformat" % sys.argv[1]}))
 PY
 )"
-    emit_spin "CI:round-$round:reformat" "CI" "$CI_MODEL" "$LAST_AGENT_ID"
+    emit_spin "CI:round-$round:reformat" "CI" "$CI_MODEL" "$(spin_resume_for ci reformat)"
   fi
-  local tracked
-  tracked="$(storyloop_fingerprint "$WORKDIR" | awk '{print $1}')"
+  local tracked=""
+  if [ "$(crew_field ci writes)" = "false" ]; then
+    tracked="$(storyloop_fingerprint "$WORKDIR" | awk '{print $1}')"
+  fi
   save_patch "$(python3 - "$tracked" "$round" <<'PY'
 import json, sys
 print(json.dumps({"ciTracked": sys.argv[1], "ciRound": int(sys.argv[2]), "awaiting": "CI:round-%s" % sys.argv[2]}))
 PY
 )"
   storyloop_ci_prompt "$WORKDIR" "$STORY_ID" "$STORY_FILE" "$PR_URL" "$BRANCH" "$MERGE_TIMEOUT" "$CONFIG_JSON" "$round" "$PR_SKILL" > "$RUN_DIR/prompt.txt"
-  emit_spin "CI:round-$round" "CI" "$CI_MODEL" ""
+  emit_spin "CI:round-$round" "CI" "$CI_MODEL" "$(spin_resume_for ci)"
+}
+
+should_learn() {
+  if [ "$NO_LEARN" = 1 ]; then
+    return 1
+  fi
+  if [ "$(storyloop_json_get "$STATE_PATH" noLearn)" = "true" ]; then
+    return 1
+  fi
+  local raise_pr merged qe_passed learn_requested
+  raise_pr="$(storyloop_json_get "$STATE_PATH" raisePr)"
+  merged="$(storyloop_json_get "$STATE_PATH" merged)"
+  qe_passed="$(storyloop_json_get "$STATE_PATH" qePassed)"
+  learn_requested="$(storyloop_json_get "$STATE_PATH" learnRequested)"
+  if [ "$raise_pr" != "true" ]; then
+    if [ "$learn_requested" = "true" ] && [ "$GH_OK" = "true" ]; then
+      return 0
+    fi
+    return 1
+  fi
+  if [ "$merged" = "true" ]; then
+    return 0
+  fi
+  if [ "$qe_passed" = "false" ]; then
+    return 0
+  fi
+  if [ "$learn_requested" = "true" ]; then
+    return 0
+  fi
+  return 1
+}
+
+finish_feature_loop() {
+  if should_learn; then
+    save_patch '{"phase":"learning","awaiting":""}'
+    return
+  fi
+  save_patch '{"phase":"done","awaiting":""}'
+}
+
+check_lesson_pr_conflict() {
+  local list_json="" other=""
+  if [ -n "$PR_SKILL" ] && [ -f "$PR_SKILL/scripts/gh-with-token.sh" ]; then
+    list_json="$(cd "$ASSET_ROOT" && bash "$PR_SKILL/scripts/gh-with-token.sh" pr list --state open --json headRefName,url 2>/dev/null || true)"
+  fi
+  [ -n "$list_json" ] || return 0
+  other="$(python3 - "$LEARN_BRANCH" "$list_json" <<'PY'
+import json, sys
+branch, raw = sys.argv[1], sys.argv[2]
+try:
+    items = json.loads(raw)
+except json.JSONDecodeError:
+    sys.exit(0)
+urls = []
+for item in items if isinstance(items, list) else []:
+    head = item.get("headRefName") or ""
+    if head != branch and head.startswith("crew/lessons-"):
+        urls.append(item.get("url") or head)
+print(" ".join(urls))
+PY
+)"
+  if [ -n "$other" ]; then
+    emit_stop "$EXIT_FAILED" "another lesson pull request is already open and could conflict: $other. Review or close it, then --resume. Do not force-push."
+  fi
+}
+
+prepare_learn_worktree() {
+  local default_branch start_ref
+  default_branch="$(storyloop_default_branch "$ASSET_ROOT" || true)"
+  [ -n "$default_branch" ] || emit_stop "$EXIT_FAILED" "cannot resolve the default branch for the lesson worktree"
+  if git -C "$ASSET_ROOT" remote get-url origin >/dev/null 2>&1; then
+    git -C "$ASSET_ROOT" fetch origin "$default_branch" >/dev/null 2>&1 || true
+  fi
+  start_ref="$(storyloop_default_start_ref "$ASSET_ROOT" "$default_branch" || true)"
+  [ -n "$start_ref" ] || emit_stop "$EXIT_FAILED" "cannot find $default_branch to create the lesson worktree"
+  LEARN_BRANCH="crew/lessons-$STORY_ID"
+  LEARN_WORKDIR="$(cd "$(dirname "$ASSET_ROOT")" && pwd)/$(basename "$ASSET_ROOT").worktrees/lessons-$STORY_ID"
+  LEARN_BASE="$default_branch"
+  check_lesson_pr_conflict
+  if [ -n "$BRANCH" ] && [ "$LEARN_BRANCH" = "$BRANCH" ]; then
+    emit_stop "$EXIT_FAILED" "lesson branch must not be the story branch"
+  fi
+  storyloop_create_learn_worktree "$ASSET_ROOT" "$LEARN_WORKDIR" "$LEARN_BRANCH" "$start_ref"
+  LEARN_BASE_SHA="$(storyloop_head_sha "$LEARN_WORKDIR")"
+  local current
+  current="$(git -C "$LEARN_WORKDIR" rev-parse --abbrev-ref HEAD)"
+  if [ "$current" = "$default_branch" ]; then
+    emit_stop "$EXIT_FAILED" "lesson worktree is on the default branch; refusing to write lessons there"
+  fi
+  if [ -n "$BRANCH" ] && [ "$current" = "$BRANCH" ]; then
+    emit_stop "$EXIT_FAILED" "lesson worktree is on the story branch; refusing to write lessons there"
+  fi
+  save_patch "$(python3 - "$LEARN_WORKDIR" "$LEARN_BRANCH" "$LEARN_BASE" "$LEARN_BASE_SHA" <<'PY'
+import json, sys
+print(json.dumps({
+    "learnWorkdir": sys.argv[1],
+    "learnBranch": sys.argv[2],
+    "learnBase": sys.argv[3],
+    "learnBaseSha": sys.argv[4],
+}))
+PY
+)"
+}
+
+assert_learn_crew_only() {
+  local base="${1:-}" code=0
+  set +e
+  if [ -n "$base" ]; then
+    python3 "$SCRIPT_DIR/crew.py" crew-paths-ok "$LEARN_WORKDIR" "$base" >/dev/null
+  else
+    python3 "$SCRIPT_DIR/crew.py" crew-paths-ok "$LEARN_WORKDIR" >/dev/null
+  fi
+  code=$?
+  set -e
+  if [ "$code" != 0 ]; then
+    emit_stop "$EXIT_FAILED" "learn worktree changed paths outside .story-loop.crew/"
+  fi
+}
+
+assert_learn_clean() {
+  if ! storyloop_is_clean "$LEARN_WORKDIR" '^\.story-loop/'; then
+    emit_stop "$EXIT_FAILED" "LEARN proposal changed the worktree. The proposal step is read-only."
+  fi
+}
+
+write_and_spin_learn() {
+  local reformat="${1:-}"
+  reset_hang_state
+  if [ -z "$LEARN_WORKDIR" ] || [ ! -d "$LEARN_WORKDIR" ]; then
+    prepare_learn_worktree
+  fi
+  if [ -n "$reformat" ]; then
+    storyloop_learn_reformat_prompt "$LEARN_WORKDIR" > "$RUN_DIR/prompt.txt"
+    save_patch '{"awaiting":"LEARN:propose:reformat"}'
+    emit_spin "LEARN:propose:reformat" "LEARN" "$LEARN_MODEL" "$(spin_resume_for learn reformat)"
+  fi
+  assert_learn_clean
+  storyloop_learn_prompt "$LEARN_WORKDIR" "$STORY_ID" "$RUN_DIR" "$CONFIG_JSON" > "$RUN_DIR/prompt.txt"
+  save_patch '{"awaiting":"LEARN:propose"}'
+  emit_spin "LEARN:propose" "LEARN" "$LEARN_MODEL" "$(spin_resume_for learn)"
+}
+
+publish_accepted_lessons() {
+  python3 "$SCRIPT_DIR/crew.py" append-lessons "$LEARN_WORKDIR" "$RUN_DIR/lesson-proposal.json" > "$RUN_DIR/lesson-append.json"
+  assert_learn_crew_only "$LEARN_BASE_SHA"
+  if storyloop_commit_crew "$LEARN_WORKDIR" "$STORY_ID: crew lessons"; then
+    storyloop_log "[Git] committed lessons on $LEARN_BRANCH"
+  else
+    storyloop_log "[Git] no new lesson files to commit"
+  fi
+  assert_learn_crew_only "$LEARN_BASE_SHA"
+}
+
+write_and_spin_learn_pr() {
+  local reformat="${1:-}"
+  reset_hang_state
+  if [ -z "$LEARN_WORKDIR" ] || [ ! -d "$LEARN_WORKDIR" ]; then
+    emit_stop "$EXIT_FAILED" "lesson worktree is missing; --resume to recreate it"
+  fi
+  if [ -n "$reformat" ]; then
+    storyloop_learn_pr_reformat_prompt "$LEARN_WORKDIR" > "$RUN_DIR/prompt.txt"
+    save_patch '{"awaiting":"LEARN:raise-pr:reformat"}'
+    emit_spin "LEARN:raise-pr:reformat" "LEARN" "$LEARN_MODEL" "$(spin_resume_for learn reformat)"
+  fi
+  check_lesson_pr_conflict
+  storyloop_learn_pr_prompt "$LEARN_WORKDIR" "$STORY_ID" "$LEARN_BRANCH" "$LEARN_BASE" "$RUN_DIR/lesson-proposal.json" "$PR_SKILL" "$CONFIG_JSON" > "$RUN_DIR/prompt.txt"
+  save_patch '{"awaiting":"LEARN:raise-pr"}'
+  emit_spin "LEARN:raise-pr" "LEARN" "$LEARN_MODEL" "$(spin_resume_for learn)"
 }
 
 merge_pull_request() {
@@ -670,8 +945,13 @@ merge_pull_request() {
     esac
     emit_stop "$EXIT_MERGE" "not merged: ${merge_err}. Pull request: $PR_URL. Fix it, then --resume."
   fi
-  save_patch '{"phase":"done","merged":true}'
-  emit_done
+  save_patch '{"merged":true}'
+  finish_feature_loop
+  load_state_vars
+  if [ "$PHASE" = "done" ]; then
+    emit_done
+  fi
+  advance
 }
 
 init_state() {
@@ -680,9 +960,9 @@ init_state() {
   sha="${BASE_OVERRIDE:-$(storyloop_head_sha "$workdir")}"
   local phase="implementing"
   [ "$QE_ONLY" = 1 ] && phase="verifying"
-  python3 - "$STATE_PATH" "$STORY_ID" "$sha" "$workdir" "$branch" "$phase" "$MAX_ROUNDS" "$SWE_MODEL" "$QE_MODEL" "$PR_MODEL" "$CI_MODEL" "$COMMIT" "$RAISE_PR" "$IN_PLACE" "$MERGE" <<'PY'
+  python3 - "$STATE_PATH" "$STORY_ID" "$sha" "$workdir" "$branch" "$phase" "$MAX_ROUNDS" "$SWE_MODEL" "$QE_MODEL" "$PR_MODEL" "$CI_MODEL" "$LEARN_MODEL" "$COMMIT" "$RAISE_PR" "$IN_PLACE" "$MERGE" "$LEARN_FLAG" "$NO_LEARN" <<'PY'
 import json, sys
-path, story, sha, workdir, branch, phase, rounds, swe, qe, pr, ci, commit, raise_pr, in_place, merge = sys.argv[1:16]
+path, story, sha, workdir, branch, phase, rounds, swe, qe, pr, ci, learn, commit, raise_pr, in_place, merge, learn_flag, no_learn = sys.argv[1:19]
 state = {
     "storyId": story,
     "baseSha": sha,
@@ -699,10 +979,13 @@ state = {
     "qeModel": qe,
     "prModel": pr,
     "ciModel": ci,
+    "learnModel": learn,
     "commit": commit == "1",
     "raisePr": raise_pr == "1",
     "inPlace": in_place == "1",
     "merge": merge == "1",
+    "learnRequested": learn_flag == "1",
+    "noLearn": no_learn == "1",
 }
 if branch:
     state["branch"] = branch
@@ -720,8 +1003,13 @@ if [ -f "$STATE_PATH" ]; then
   if [ "$RESUME" != 1 ] && [ "$NEVER_STARTED" != 1 ] && [ -z "$AGENT_REPLY" ] && [ -z "$AGENT_HUNG" ]; then
     emit_stop "$EXIT_PREFLIGHT" "state already exists at $STATE_PATH. Use --resume to continue, or delete $RUN_DIR to start over."
   fi
-  if [ ! -d "$WORKDIR" ] && [ "$PHASE" != "done" ] && [ "$PHASE" != "merging" ]; then
+  if [ ! -d "$WORKDIR" ] && [ "$PHASE" != "done" ] && [ "$PHASE" != "merging" ] && [ "$PHASE" != "learning" ] && [ "$PHASE" != "raising-lesson-pr" ]; then
     emit_stop "$EXIT_PREFLIGHT" "working directory $WORKDIR from the earlier run is gone"
+  fi
+  if [ "$PHASE" = "learning" ] || [ "$PHASE" = "raising-lesson-pr" ]; then
+    if [ -n "$LEARN_WORKDIR" ] && [ ! -d "$LEARN_WORKDIR" ]; then
+      emit_stop "$EXIT_PREFLIGHT" "lesson working directory $LEARN_WORKDIR from the earlier run is gone"
+    fi
   fi
   if [ "$RESUME" = 1 ] && [ -n "$MAX_ROUNDS" ]; then
     save_patch "$(python3 - "$MAX_ROUNDS" <<'PY'
@@ -758,6 +1046,12 @@ fi
 if [ "$MERGE" = 0 ]; then
   save_patch '{"merge":false}'
 fi
+if [ "$NO_LEARN" = 1 ]; then
+  save_patch '{"noLearn":true}'
+fi
+if [ "$LEARN_FLAG" = 1 ]; then
+  save_patch '{"learnRequested":true}'
+fi
 
 # Resume may raise the round cap stored in state.
 if [ -n "$(storyloop_json_get "$STATE_PATH" maxRounds)" ]; then
@@ -766,11 +1060,13 @@ fi
 SWE_MODEL="$(storyloop_json_get "$STATE_PATH" sweModel)"
 QE_MODEL="$(storyloop_json_get "$STATE_PATH" qeModel)"
 PR_MODEL="$(storyloop_json_get "$STATE_PATH" prModel)"
-[ -n "$SWE_MODEL" ] || SWE_MODEL="grok-4.7-high"
-[ -n "$QE_MODEL" ] || QE_MODEL="cursor-grok-4.6-high"
-[ -n "$PR_MODEL" ] || PR_MODEL="gemini-3-flash"
+[ -n "$SWE_MODEL" ] || SWE_MODEL="$(crew_field swe model)"
+[ -n "$QE_MODEL" ] || QE_MODEL="$(crew_field qe model)"
+[ -n "$PR_MODEL" ] || PR_MODEL="$(crew_field pr model)"
 CI_MODEL="$(storyloop_json_get "$STATE_PATH" ciModel)"
-[ -n "$CI_MODEL" ] || CI_MODEL="cursor-grok-4.6-high"
+[ -n "$CI_MODEL" ] || CI_MODEL="$(crew_field ci model)"
+LEARN_MODEL="$(storyloop_json_get "$STATE_PATH" learnModel)"
+[ -n "$LEARN_MODEL" ] || LEARN_MODEL="$(crew_field learn model)"
 
 storyloop_log "[runner] $STORY_ID workdir=$WORKDIR base=${BASE_SHA:0:7} phase=$PHASE"
 
@@ -805,7 +1101,8 @@ PY
           if [ "$(storyloop_json_get "$STATE_PATH" raisePr)" = "true" ]; then
             save_patch '{"phase":"raising-pr","awaiting":"","qePassed": true}'
           else
-            save_patch '{"phase":"done","awaiting":"","qePassed": true}'
+            save_patch '{"awaiting":"","qePassed": true}'
+            finish_feature_loop
           fi
           ;;
         SWE:ci-fix-*)
@@ -842,7 +1139,7 @@ PY
       python3 -c 'import json,sys; json.dump(json.load(open(sys.argv[1]))["report"], open(sys.argv[2],"w"), indent=2)' "$TMP/qe-parsed.json" "$RUN_DIR/qe-round-$round.json"
       local after
       after="$(storyloop_fingerprint "$WORKDIR" | awk '{print $1}')"
-      if [ -n "$QE_TRACKED" ] && [ "$after" != "$QE_TRACKED" ]; then
+      if [ "$(crew_field qe writes)" = "false" ] && [ -n "$QE_TRACKED" ] && [ "$after" != "$QE_TRACKED" ]; then
         emit_stop "$EXIT_FAILED" "QE round $round changed tracked files. Its verdict cannot be trusted. Inspect with git diff, undo, and re-run with --resume."
       fi
       local verdict criteria blocking static_file
@@ -979,7 +1276,7 @@ PY
       python3 -c 'import json,sys; json.dump(json.load(open(sys.argv[1]))["report"], open(sys.argv[2],"w"), indent=2)' "$TMP/ci-parsed.json" "$RUN_DIR/ci-round-$round.json"
       local after
       after="$(storyloop_fingerprint "$WORKDIR" | awk '{print $1}')"
-      if [ -n "$CI_TRACKED" ] && [ "$after" != "$CI_TRACKED" ]; then
+      if [ "$(crew_field ci writes)" = "false" ] && [ -n "$CI_TRACKED" ] && [ "$after" != "$CI_TRACKED" ]; then
         emit_stop "$EXIT_FAILED" "CI round $round changed tracked files. Its verdict cannot be trusted. Inspect with git diff, undo, and re-run with --resume."
       fi
       local verdict
@@ -990,6 +1287,8 @@ PY
         if [ "$(storyloop_json_get "$STATE_PATH" merge)" = "true" ] &&
            [ "$(storyloop_json_get "$STATE_PATH" qePassed)" = "true" ]; then
           next="merging"
+        elif should_learn; then
+          next="learning"
         fi
         save_patch "$(python3 - "$round" "$next" <<'PY'
 import json, sys
@@ -1021,6 +1320,80 @@ PY
 )"
       fi
       ;;
+    LEARN:propose:reformat|LEARN:propose)
+      local raw="$RUN_DIR/learn.raw.txt"
+      cp "$AGENT_REPLY" "$raw"
+      set +e
+      storyloop_py parse_learn "$raw" > "$RUN_DIR/lesson-proposal.json"
+      local parse_code=$?
+      set -e
+      if [ "$parse_code" != 0 ]; then
+        case "$label" in
+          *:reformat)
+            emit_stop "$EXIT_FAILED" "LEARN agent gave no valid report: see $raw"
+            ;;
+          *)
+            storyloop_log "[LEARN] report unreadable; asking once more"
+            LAST_AGENT_ID="$AGENT_ID"
+            write_and_spin_learn reformat
+            ;;
+        esac
+      fi
+      assert_learn_clean
+      local verdict report_story
+      verdict="$(storyloop_json_get "$RUN_DIR/lesson-proposal.json" verdict)"
+      report_story="$(storyloop_json_get "$RUN_DIR/lesson-proposal.json" storyId)"
+      if [ "$report_story" != "$STORY_ID" ]; then
+        emit_stop "$EXIT_FAILED" "LEARN report storyId $report_story does not match $STORY_ID"
+      fi
+      storyloop_log "[LEARN] verdict=$verdict"
+      if [ "$verdict" = "NONE" ]; then
+        save_patch '{"phase":"done","awaiting":"","lessonVerdict":"NONE"}'
+      else
+        publish_accepted_lessons
+        if [ "$(storyloop_head_sha "$LEARN_WORKDIR")" = "$LEARN_BASE_SHA" ]; then
+          storyloop_log "[LEARN] accepted lessons were already present; skipping the lesson pull request"
+          save_patch '{"phase":"done","awaiting":"","lessonVerdict":"PROPOSE"}'
+        else
+          save_patch '{"phase":"raising-lesson-pr","awaiting":"","lessonVerdict":"PROPOSE"}'
+        fi
+      fi
+      ;;
+    LEARN:raise-pr|LEARN:raise-pr:reformat)
+      local raw="$RUN_DIR/lesson-pr.raw.txt"
+      cp "$AGENT_REPLY" "$raw"
+      set +e
+      storyloop_py parse_pr "$raw" > "$RUN_DIR/lesson-pr.json"
+      local parse_code=$?
+      set -e
+      if [ "$parse_code" != 0 ]; then
+        case "$label" in
+          LEARN:raise-pr:reformat)
+            emit_stop "$EXIT_FAILED" "lesson PR agent gave no valid report: see $raw"
+            ;;
+          *)
+            storyloop_log "[LEARN] lesson PR report unreadable; asking once more"
+            LAST_AGENT_ID="$AGENT_ID"
+            write_and_spin_learn_pr reformat
+            ;;
+        esac
+      fi
+      assert_learn_crew_only "$LEARN_BASE_SHA"
+      local status url
+      status="$(storyloop_json_get "$RUN_DIR/lesson-pr.json" status)"
+      url="$(storyloop_json_get "$RUN_DIR/lesson-pr.json" url)"
+      storyloop_log "[LEARN] lesson PR status=$status${url:+ url=$url}"
+      if [ "$status" = "failed" ]; then
+        local err
+        err="$(storyloop_json_get "$RUN_DIR/lesson-pr.json" error)"
+        emit_stop "$EXIT_FAILED" "opening the lesson pull request failed: ${err:-see lesson-pr.json}"
+      fi
+      save_patch "$(python3 - "$url" <<'PY'
+import json, sys
+print(json.dumps({"lessonPrUrl": sys.argv[1], "phase": "done", "awaiting": ""}))
+PY
+)"
+      ;;
     *)
       emit_stop "$EXIT_STARTUP" "unknown awaiting label $label"
       ;;
@@ -1041,13 +1414,17 @@ if [ -n "$AWAITING" ] && [ -z "$AGENT_REPLY" ] && [ -z "$AGENT_HUNG" ]; then
     emit_stop "$EXIT_FAILED" "awaiting $AWAITING but prompt.txt is missing; delete $RUN_DIR and start over"
   fi
   case "$AWAITING" in
-    SWE:*) emit_spin "$AWAITING" "SWE" "$SWE_MODEL" "$SWE_AGENT_ID" ;;
-    QE:*:reformat) emit_spin "$AWAITING" "QE" "$QE_MODEL" "$LAST_AGENT_ID" ;;
-    QE:*) emit_spin "$AWAITING" "QE" "$QE_MODEL" "" ;;
-    PR:reformat) emit_spin "$AWAITING" "PR" "$PR_MODEL" "$LAST_AGENT_ID" ;;
-    PR:*) emit_spin "$AWAITING" "PR" "$PR_MODEL" "" ;;
-    CI:*:reformat) emit_spin "$AWAITING" "CI" "$CI_MODEL" "$LAST_AGENT_ID" ;;
-    CI:*) emit_spin "$AWAITING" "CI" "$CI_MODEL" "" ;;
+    SWE:*) emit_spin "$AWAITING" "SWE" "$SWE_MODEL" "$(spin_resume_for swe)" ;;
+    QE:*:reformat) emit_spin "$AWAITING" "QE" "$QE_MODEL" "$(spin_resume_for qe reformat)" ;;
+    QE:*) emit_spin "$AWAITING" "QE" "$QE_MODEL" "$(spin_resume_for qe)" ;;
+    PR:reformat) emit_spin "$AWAITING" "PR" "$PR_MODEL" "$(spin_resume_for pr reformat)" ;;
+    PR:*) emit_spin "$AWAITING" "PR" "$PR_MODEL" "$(spin_resume_for pr)" ;;
+    CI:*:reformat) emit_spin "$AWAITING" "CI" "$CI_MODEL" "$(spin_resume_for ci reformat)" ;;
+    CI:*) emit_spin "$AWAITING" "CI" "$CI_MODEL" "$(spin_resume_for ci)" ;;
+    LEARN:propose:reformat) emit_spin "$AWAITING" "LEARN" "$LEARN_MODEL" "$(spin_resume_for learn reformat)" ;;
+    LEARN:propose) emit_spin "$AWAITING" "LEARN" "$LEARN_MODEL" "$(spin_resume_for learn)" ;;
+    LEARN:raise-pr:reformat) emit_spin "$AWAITING" "LEARN" "$LEARN_MODEL" "$(spin_resume_for learn reformat)" ;;
+    LEARN:raise-pr) emit_spin "$AWAITING" "LEARN" "$LEARN_MODEL" "$(spin_resume_for learn)" ;;
     *) emit_stop "$EXIT_STARTUP" "unknown awaiting label $AWAITING" ;;
   esac
 fi
@@ -1078,9 +1455,13 @@ advance() {
       ;;
     raising-pr)
       if [ "$(storyloop_json_get "$STATE_PATH" raisePr)" != "true" ]; then
-        save_patch '{"phase":"done"}'
+        finish_feature_loop
         load_state_vars
-        emit_done
+        if [ "$PHASE" = "done" ]; then
+          emit_done
+        fi
+        advance
+        return
       fi
       write_and_spin_pr
       ;;
@@ -1095,14 +1476,25 @@ advance() {
       ;;
     merging)
       if [ "$(storyloop_json_get "$STATE_PATH" merge)" != "true" ]; then
-        save_patch '{"phase":"done"}'
-        emit_done
+        finish_feature_loop
+        load_state_vars
+        if [ "$PHASE" = "done" ]; then
+          emit_done
+        fi
+        advance
+        return
       fi
       # A worktree already removed by hand still needs its merge confirmed.
       if [ ! -d "$WORKDIR" ]; then
         emit_stop "$EXIT_MERGE" "not confirmed: $WORKDIR is gone. Check $PR_URL."
       fi
       merge_pull_request
+      ;;
+    learning)
+      write_and_spin_learn
+      ;;
+    raising-lesson-pr)
+      write_and_spin_learn_pr
       ;;
     done)
       emit_done

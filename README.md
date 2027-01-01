@@ -181,7 +181,7 @@ Implement a user story with a software-engineer agent, verify it with a fresh qu
 - After the PR, a new CI agent waits until every check finishes; CI failures go back to SWE, then the PR is updated and CI is checked again
 - After QE PASS and CI PASS, confirms CI and a conflict-free branch, merges the PR, and removes the worktree (`--no-merge` to stop after CI is green)
 - Repo rules live in `.story-loop.json` (example included for a docs-driven Electron project)
-- The crew roster (`crew/roster.yaml`) sets each role's model, session, and write policy; `.story-loop.agents.yaml` can overlay model, persona, and instructions
+- The crew roster (`crew/roster.yaml`) sets each role's model, session, and write policy; `.story-loop.roster.yaml` can overlay models for one repo; an optional `.story-loop.agents.yaml` can add persona, instructions, extra context, or skills
 - Asset repos may extend every crew card from committed `.story-loop.crew/` files; after a finished run, LEARN can open a lesson pull request into the default branch (`--no-learn` to skip)
 
 **Requires:** Python 3 and `GH_TOKEN` when opening a PR. Each run spends Cursor usage; use `--dry-run` first.

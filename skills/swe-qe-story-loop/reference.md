@@ -39,7 +39,7 @@ All fields are optional. Unknown fields are rejected.
 
 ## Crew roster and cards
 
-Every run loads `crew/roster.yaml` from the skill directory. Unknown roles and fields are rejected. The five roles `swe`, `qe`, `pr`, `ci`, and `learn` are required.
+Every run loads `crew/roster.yaml` from the skill directory. Unknown roles and fields are rejected. The five roles `swe`, `qe`, `pr`, `ci`, and `learn` are required. An optional `<repo>/.story-loop.roster.yaml` may then overlay `model` for any subset of those roles. `session`, `writes`, `report`, and `card` stay on the skill roster.
 
 | Field (under `crew.swe`, `.qe`, `.pr`, `.ci`, `.learn`) | Values | Purpose |
 | --- | --- | --- |
@@ -60,7 +60,7 @@ Prompt order for a role:
 
 Task rules take precedence over the cards. Extensions are loaded from the asset repo root, never from the story worktree. A missing `.story-loop.crew/` file is allowed. A present file extends the matching skill card; it does not replace it. Copy `examples/story-loop.crew/` into the asset repo and commit it. Do not put durable lessons only under `.story-loop/runs/`.
 
-A skill-wide lesson belongs on the skill role card. A repo lesson belongs on the asset extension. A change to how the driver starts or polices a role belongs on the roster.
+A skill-wide lesson belongs on the skill role card. A repo lesson belongs on the asset extension. A change to how the driver starts or polices a role belongs on the skill roster. A repo-only model change belongs in `.story-loop.roster.yaml`.
 
 The roster uses the same YAML subset as `.story-loop.agents.yaml`.
 
@@ -80,9 +80,23 @@ Committed path in the asset repo:
 
 `--dry-run` prints the skill card and any asset extension.
 
+## `.story-loop.roster.yaml`
+
+Optional partial overlay of the skill crew roster. Copy `examples/story-loop.roster.yaml` to `<repo>/.story-loop.roster.yaml`. Roles are optional. The only allowed field is `model`. Unknown roles and fields are rejected, including `session`, `writes`, `report`, and `card`.
+
+```yaml
+crew:
+  qe:
+    model: grok-4.7-high
+  pr:
+    model: grok-4.7-low
+```
+
+`--dry-run` prints the overlay path when the file is present.
+
 ## `.story-loop.agents.yaml`
 
-Per-agent overlay. Optional; `--agents <path>` reads another file. Unknown roles and fields are rejected. This file can override `model` and add persona or instructions. It cannot change `session` or `writes`.
+Per-agent overlay. Optional; `--agents <path>` reads another file. There is no copy-from example; write the file only when a role needs persona, instructions, extra context, or skills. Unknown roles and fields are rejected. This file can also override `model`. It cannot change `session` or `writes`. Prefer `.story-loop.roster.yaml` when the only change is the model.
 
 | Field (under `agents.swe`, `.qe`, `.pr`, `.ci`, `.learn`) | Type | Purpose |
 | --- | --- | --- |
@@ -92,7 +106,7 @@ Per-agent overlay. Optional; `--agents <path>` reads another file. Unknown roles
 | `context` | list | Extra files or notes this agent reads first |
 | `skills` | list | Skill files this agent reads and follows |
 
-Model precedence, highest first: `--swe-model` / `--qe-model` / `--pr-model` / `--ci-model` / `--learn-model`; then `--model` or `$STORY_LOOP_MODEL` (SWE and QE) or `$STORY_LOOP_PR_MODEL` (PR); then this file; then `crew/roster.yaml`. `--model` does not change the CI or LEARN agent.
+Model precedence, highest first: `--swe-model` / `--qe-model` / `--pr-model` / `--ci-model` / `--learn-model`; then `--model` or `$STORY_LOOP_MODEL` (SWE and QE) or `$STORY_LOOP_PR_MODEL` (PR); then this file; then `.story-loop.roster.yaml`; then `crew/roster.yaml`. `--model` does not change the CI or LEARN agent.
 
 Models are fixed when a run starts and kept on `--resume`. Persona and lists are read again on every driver call, so pass the same `--agents` each time. They are added to the prompt ahead of the built-in rules, which take precedence: for example, QE stays read-only.
 
@@ -271,7 +285,7 @@ The parent chat starts that agent with the Task tool, then re-runs the driver wi
 
 ## Design choices
 
-- **Crew roster owns role policy.** `crew/roster.yaml` sets model, session, writes, report, and card for SWE, QE, PR, CI, and LEARN. Cold QE, warm SWE, cold PR, cold CI, and cold LEARN are roster values: QE has no memory, so it checks what is on disk. SWE is resumed so fixes build on the original chat. The PR agent is a new chat so it cannot rewrite the verified (or exhausted) code under the guise of publishing. The CI agent is a new chat so it reports the GitHub checks as they are, then SWE fixes any failure. LEARN is a new chat so lesson extraction stays separate from feature development.
+- **Crew roster owns role policy.** `crew/roster.yaml` sets model, session, writes, report, and card for SWE, QE, PR, CI, and LEARN. An asset `.story-loop.roster.yaml` may override only `model`. Cold QE, warm SWE, cold PR, cold CI, and cold LEARN are roster values: QE has no memory, so it checks what is on disk. SWE is resumed so fixes build on the original chat. The PR agent is a new chat so it cannot rewrite the verified (or exhausted) code under the guise of publishing. The CI agent is a new chat so it reports the GitHub checks as they are, then SWE fixes any failure. LEARN is a new chat so lesson extraction stays separate from feature development.
 - **Asset repos extend cards.** Skill cards stay the default. `.story-loop.crew/` in the asset repo adds rules; it does not replace the skill cards.
 - **SWE owns passing unit tests.** After implement, continue, and fix, SWE runs the project's unit tests and does not finish until they pass. QE still re-runs the tests independently.
 - **PR after PASS or after the round limit.** Finalize and Done status run only on PASS. At `--max-rounds` with remaining defects, skip finalize, commit the work, and open a PR that lists every remaining defect. `--no-pr` skips publishing. `--model` does not change the PR agent; that stays the roster PR model unless `--pr-model` or `$STORY_LOOP_PR_MODEL` is set.
@@ -289,7 +303,8 @@ The parent chat starts that agent with the Task tool, then re-runs the driver wi
 1. Copy the example config, then edit `context`, `qeChecks`, `forbiddenContent`, and `finalizeInstructions` to that repo's rules.
 2. If stories are not markdown tables with a `Status` row, leave `preflight` out. Only the acceptance section is required.
 3. Put hard rules in `forbiddenContent` when a regex can catch them. Put judgment rules in `qeChecks`.
-4. Run `--dry-run` on one Ready story and read the prompts before the first real run.
+4. Copy `examples/story-loop.roster.yaml` when that repo should use different models than the skill roster.
+5. Run `--dry-run` on one Ready story and read the prompts before the first real run.
 
 ## Limits
 

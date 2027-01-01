@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Crew roster and role cards for the SWE/QE story loop.
 
-  crew.py attach <config.json> <skill-dir>              add the resolved roster to config
+  crew.py attach <config.json> <skill-dir> [asset-root] add the resolved roster to config
   crew.py card <skill-dir> <role> [asset-root]          print skill cards and asset extensions
   crew.py field <config.json> <role> <key>              print one roster field
   crew.py append-lessons <workdir> <proposal.json>      append accepted lessons to crew cards
@@ -23,6 +23,8 @@ SESSIONS = ("resume", "fresh")
 WRITES = ("true", "false", "git-only", "crew-only")
 REPORTS = ("none", "qe", "pr", "ci", "learn")
 CREW_DIR = ".story-loop.crew"
+ROSTER_OVERLAY = ".story-loop.roster.yaml"
+OVERLAY_FIELDS = ("model",)
 
 
 def die(message):
@@ -46,10 +48,7 @@ def as_text(value, where):
     return value.strip()
 
 
-def load_roster(skill_dir):
-    path = skill_dir / "crew" / "roster.yaml"
-    if not path.is_file():
-        die(f"crew roster is missing: {path}")
+def parse_crew_yaml(path):
     try:
         raw = parse_yaml(path.read_text(encoding="utf-8"))
     except (YamlError, OSError) as error:
@@ -62,12 +61,20 @@ def load_roster(skill_dir):
     crew = raw.get("crew") or {}
     if not isinstance(crew, dict):
         die(f"{path}: crew must be a mapping")
-    missing = [role for role in ROLES if role not in crew]
     extra = sorted(set(crew) - set(ROLES))
-    if missing:
-        die(f"{path}: missing roles: " + ", ".join(missing))
     if extra:
         die(f"{path}: unknown roles: " + ", ".join(extra))
+    return crew
+
+
+def load_skill_roster(skill_dir):
+    path = skill_dir / "crew" / "roster.yaml"
+    if not path.is_file():
+        die(f"crew roster is missing: {path}")
+    crew = parse_crew_yaml(path)
+    missing = [role for role in ROLES if role not in crew]
+    if missing:
+        die(f"{path}: missing roles: " + ", ".join(missing))
     out = {}
     for role in ROLES:
         settings = crew.get(role) or {}
@@ -101,6 +108,38 @@ def load_roster(skill_dir):
     return out
 
 
+def apply_roster_overlay(roster, path):
+    crew = parse_crew_yaml(path)
+    for role, settings in crew.items():
+        settings = settings or {}
+        if not isinstance(settings, dict):
+            die(f"{path}: crew.{role} must be a mapping")
+        unknown_fields = set(settings) - set(OVERLAY_FIELDS)
+        if unknown_fields:
+            die(
+                f"{path}: unknown fields in crew.{role}: "
+                + ", ".join(sorted(unknown_fields))
+                + "; asset roster overlay may set only model. session, writes, report, and card stay on crew/roster.yaml"
+            )
+        if "model" not in settings:
+            continue
+        model = as_text(settings["model"], f"crew.{role}.model")
+        if not model or any(ch.isspace() for ch in model):
+            die(f"{path}: crew.{role}.model must be a single model id")
+        roster[role]["model"] = model
+    return roster
+
+
+def load_roster(skill_dir, asset_root=""):
+    out = load_skill_roster(skill_dir)
+    if not asset_root:
+        return out
+    overlay = Path(asset_root).resolve() / ROSTER_OVERLAY
+    if overlay.is_file():
+        apply_roster_overlay(out, overlay)
+    return out
+
+
 def read_card(path):
     text = path.read_text(encoding="utf-8").strip()
     if not text:
@@ -114,9 +153,9 @@ def read_extension(path):
     return path.read_text(encoding="utf-8").strip()
 
 
-def cmd_attach(config_path, skill_path):
+def cmd_attach(config_path, skill_path, asset_root=""):
     config = json.loads(Path(config_path).read_text(encoding="utf-8"))
-    config["crew"] = load_roster(skill_dir_of(skill_path))
+    config["crew"] = load_roster(skill_dir_of(skill_path), asset_root)
     json.dump(config, sys.stdout, indent=2)
     sys.stdout.write("\n")
 
@@ -247,8 +286,8 @@ def main(argv):
     if len(argv) < 2:
         die("usage: crew.py attach|card|field|append-lessons|crew-paths-ok ...")
     command = argv[1]
-    if command == "attach" and len(argv) == 4:
-        cmd_attach(argv[2], argv[3])
+    if command == "attach" and len(argv) in (4, 5):
+        cmd_attach(argv[2], argv[3], argv[4] if len(argv) == 5 else "")
         return
     if command == "card" and len(argv) in (4, 5):
         cmd_card(argv[2], argv[3], argv[4] if len(argv) == 5 else "")
@@ -262,7 +301,7 @@ def main(argv):
     if command == "crew-paths-ok" and len(argv) in (3, 4):
         cmd_crew_paths_ok(argv[2], argv[3] if len(argv) == 4 else "")
         return
-    die("usage: crew.py attach <config.json> <skill-dir> | card <skill-dir> <role> [asset-root] | field <config.json> <role> <key> | append-lessons <workdir> <proposal.json> | crew-paths-ok <workdir> [base-sha]")
+    die("usage: crew.py attach <config.json> <skill-dir> [asset-root] | card <skill-dir> <role> [asset-root] | field <config.json> <role> <key> | append-lessons <workdir> <proposal.json> | crew-paths-ok <workdir> [base-sha]")
 
 
 if __name__ == "__main__":

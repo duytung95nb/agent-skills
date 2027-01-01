@@ -229,7 +229,7 @@ elif [ ! -f "$AGENTS_PATH" ]; then
   storyloop_die "cannot read agents file $AGENTS_PATH"
 fi
 python3 "$SCRIPT_DIR/agents.py" merge "$CONFIG_JSON" "$AGENTS_PATH" > "$TMP/merged.json"
-python3 "$SCRIPT_DIR/crew.py" attach "$TMP/merged.json" "$SKILL_DIR" > "$TMP/crew.json"
+python3 "$SCRIPT_DIR/crew.py" attach "$TMP/merged.json" "$SKILL_DIR" "$ASSET_ROOT" > "$TMP/crew.json"
 mv "$TMP/crew.json" "$CONFIG_JSON"
 
 STORY_JSON="$TMP/story.json"
@@ -320,6 +320,11 @@ PR_SKILL="$(storyloop_pr_skill_dir "$SCRIPT_DIR" || true)"
 if [ "$DRY_RUN" = 1 ]; then
   echo "Models: SWE=$SWE_MODEL QE=$QE_MODEL PR=$PR_MODEL CI=$CI_MODEL LEARN=$LEARN_MODEL"
   echo "Crew: SWE session=$(crew_field swe session) writes=$(crew_field swe writes); QE session=$(crew_field qe session) writes=$(crew_field qe writes); PR session=$(crew_field pr session) writes=$(crew_field pr writes); CI session=$(crew_field ci session) writes=$(crew_field ci writes); LEARN session=$(crew_field learn session) writes=$(crew_field learn writes)"
+  if [ -f "$ASSET_ROOT/.story-loop.roster.yaml" ]; then
+    echo "Asset roster overlay: $ASSET_ROOT/.story-loop.roster.yaml"
+  else
+    echo "Asset roster overlay: none"
+  fi
   if [ -d "$ASSET_ROOT/.story-loop.crew" ]; then
     echo "Asset crew extensions: $ASSET_ROOT/.story-loop.crew"
   else

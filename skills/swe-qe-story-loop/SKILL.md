@@ -16,7 +16,7 @@ You (this chat) are the orchestrator. Bash scripts do keys, preflight, isolation
 
 The story file is the oracle. QE checks its "Done when" list, standing constraints in the configured context files, and the definition of done. Deterministic checks (secrets, forbidden patterns, empty diff) run before each QE round at no token cost.
 
-The crew roster is the source of truth for each role. The driver reads [crew/roster.yaml](crew/roster.yaml) for model, session (`resume` or `fresh`), and writes (`true`, `false`, `git-only`, or `crew-only`). Each spin injects [crew/shared.md](crew/shared.md) and that role's card ([crew/swe.md](crew/swe.md), [crew/qe.md](crew/qe.md), [crew/pr.md](crew/pr.md), [crew/ci.md](crew/ci.md), [crew/learn.md](crew/learn.md)). An asset repo may extend those cards from committed `.story-loop.crew/` files. Put a skill-wide lesson on the skill card; put a repo lesson on the asset extension.
+The crew roster is the source of truth for each role. The driver reads [crew/roster.yaml](crew/roster.yaml) for model, session (`resume` or `fresh`), and writes (`true`, `false`, `git-only`, or `crew-only`). An asset repo may override only `model` with committed `.story-loop.roster.yaml`; session, writes, report, and card stay on the skill roster. Each spin injects [crew/shared.md](crew/shared.md) and that role's card ([crew/swe.md](crew/swe.md), [crew/qe.md](crew/qe.md), [crew/pr.md](crew/pr.md), [crew/ci.md](crew/ci.md), [crew/learn.md](crew/learn.md)). An asset repo may extend those cards from committed `.story-loop.crew/` files. Put a skill-wide lesson on the skill card; put a repo lesson on the asset extension.
 
 ## How It Works
 
@@ -52,9 +52,9 @@ Python 3 is required (JSON only). There is no Node or npm step. Opening a PR nee
 - `<story-file-or-id>` - path to the story markdown, or an id like `US-07` when `storiesDir` is set in the config
 
 **Options:**
-- `--dry-run` - preflight and print SWE, QE, PR, CI, and LEARN prompts, including any asset crew extensions; starts no agents
+- `--dry-run` - preflight and print SWE, QE, PR, CI, and LEARN prompts, including any asset roster overlay and crew extensions; starts no agents
 - `--max-rounds <n>` - QE rounds before publishing with remaining defects, and CI fix rounds after a PR (default 3)
-- `--model <id>`, `--swe-model <id>`, `--qe-model <id>`, `--pr-model <id>`, `--ci-model <id>`, `--learn-model <id>` - defaults come from [crew/roster.yaml](crew/roster.yaml). `--model` or `$STORY_LOOP_MODEL` sets SWE and QE only. These flags and variables override `model` in the agents YAML, which overrides the roster. The id must be one the Task tool accepts
+- `--model <id>`, `--swe-model <id>`, `--qe-model <id>`, `--pr-model <id>`, `--ci-model <id>`, `--learn-model <id>` - defaults come from [crew/roster.yaml](crew/roster.yaml). `--model` or `$STORY_LOOP_MODEL` sets SWE and QE only. These flags and variables override `model` in the agents YAML, which overrides `.story-loop.roster.yaml`, which overrides the skill roster. The id must be one the Task tool accepts
 - `--learn` - run LEARN even when the default would skip it. With `--no-pr`, this also requires `GH_TOKEN`
 - `--no-learn` - skip LEARN and the lesson pull request
 - `--qe-only` - skip implementation; verify existing work
@@ -143,13 +143,13 @@ bash scripts/run-story-loop.sh US-07 --resume --max-rounds 5
 
 ## Setup per repository
 
-The runner works with no config, using only the story's "Done when" section. For standing constraints, copy a config to `<repo>/.story-loop.json`. For the social-channel-building-tool repository use `examples/social-channel-building-tool.story-loop.json`. To extend crew cards, copy [examples/story-loop.crew/shared.md](examples/story-loop.crew/shared.md), [swe.md](examples/story-loop.crew/swe.md), [qe.md](examples/story-loop.crew/qe.md), [pr.md](examples/story-loop.crew/pr.md), [ci.md](examples/story-loop.crew/ci.md), and [learn.md](examples/story-loop.crew/learn.md) to `<repo>/.story-loop.crew/` and commit them. Config fields, crew overlays, the QE report schema, and the learn report schema are in [reference.md](reference.md).
+The runner works with no config, using only the story's "Done when" section. For standing constraints, copy a config to `<repo>/.story-loop.json`. For the social-channel-building-tool repository use `examples/social-channel-building-tool.story-loop.json`. To override models for one repository, copy [examples/story-loop.roster.yaml](examples/story-loop.roster.yaml) to `<repo>/.story-loop.roster.yaml`. To extend crew cards, copy [examples/story-loop.crew/shared.md](examples/story-loop.crew/shared.md), [swe.md](examples/story-loop.crew/swe.md), [qe.md](examples/story-loop.crew/qe.md), [pr.md](examples/story-loop.crew/pr.md), [ci.md](examples/story-loop.crew/ci.md), and [learn.md](examples/story-loop.crew/learn.md) to `<repo>/.story-loop.crew/` and commit them. Config fields, crew overlays, the QE report schema, and the learn report schema are in [reference.md](reference.md).
 
 Install `raise-github-pull-request` next to this skill so the PR agent can use its token scripts. Without it, the PR agent still runs and uses `gh` with `GH_TOKEN` loaded from `.env`.
 
 ## Crew roster and cards
 
-Every run loads [crew/roster.yaml](crew/roster.yaml). That file sets each role's model, whether the Task agent is resumed or started fresh, whether it may write, which JSON report it returns, and which card is injected into the prompt.
+Every run loads [crew/roster.yaml](crew/roster.yaml). That file sets each role's model, whether the Task agent is resumed or started fresh, whether it may write, which JSON report it returns, and which card is injected into the prompt. Copy [examples/story-loop.roster.yaml](examples/story-loop.roster.yaml) to `<repo>/.story-loop.roster.yaml` to override `model` for that repository. The overlay cannot change `session`, `writes`, `report`, or `card`.
 
 ```yaml
 crew:
@@ -161,22 +161,11 @@ crew:
     card: crew/qe.md
 ```
 
-Edit the roster when the driver should start a role differently. Edit the skill role card when every repo should follow a new lesson. Edit `<repo>/.story-loop.crew/<role>.md` when only that asset repo should follow it. A present extension file extends the skill card; it does not replace it. Missing files are allowed. `--dry-run` prints the resolved models, session, writes, skill cards, and any asset extensions.
+Edit the roster when the driver should start a role differently in every repo. Edit `<repo>/.story-loop.roster.yaml` when only that asset repo should use different models. Edit the skill role card when every repo should follow a new lesson. Edit `<repo>/.story-loop.crew/<role>.md` when only that asset repo should follow it. A present extension file extends the skill card; it does not replace it. Missing files are allowed. `--dry-run` prints the resolved models, session, writes, skill cards, and any asset extensions.
 
 ## Configure each agent
 
-To override a model, persona, or extra instructions for one repository, copy [examples/story-loop.agents.yaml](examples/story-loop.agents.yaml) to `<repo>/.story-loop.agents.yaml`. Roles are `swe`, `qe`, `pr`, `ci`, and `learn`; every field is optional. The overlay cannot change `session` or `writes`; those stay on the roster.
-
-```yaml
-agents:
-  qe:
-    model: cursor-grok-4.6-high
-    persona: You are a pragmatic quality engineer.
-    instructions:
-      - Try empty and malformed input.
-```
-
-Fields and limits are in [reference.md](reference.md).
+Optional `<repo>/.story-loop.agents.yaml` can add persona, instructions, extra context, or skills for one role. For a model-only change, use `.story-loop.roster.yaml`. The overlay cannot change `session` or `writes`; those stay on the roster. Fields are in [reference.md](reference.md).
 
 ## Output
 

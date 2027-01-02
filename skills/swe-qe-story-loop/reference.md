@@ -240,30 +240,38 @@ After QE PASS, the PR body mentions that QE passed. After the round limit, the b
 
 ```text
 <repo>/.story-loop/runs/<id>/
-  state.json            phase, round, sweAgentId, baseSha, workdir, pending defects, prUrl, qePassed, hangRetries
-  prompt.txt            prompt for the current Task spin
-  original-prompt.txt   original spin prompt, kept during hang recovery
-  watch-state.json      last hang-check snapshot
-  hang-N.json           watch report that triggered recovery N
-  hang-report.json      latest hang report written by the parent chat
-  last-reply.txt        written by the parent chat after each Task agent
-  qe-round-N.json       validated report
-  qe-round-N.raw.txt    full QE reply
-  pending-defects.json  last blocking+minor defect list (also used at the round limit and after CI FAIL)
-  pr.json               PR agent report
-  closeout.json         CLOSEOUT agent report
-  closeout.raw.txt      full CLOSEOUT reply
-  pr.raw.txt            full PR agent reply
-  ci-round-N.json       validated CI report
-  ci-round-N.raw.txt    full CI agent reply
-  learn.raw.txt         full LEARN proposal reply
-  lesson-proposal.json  validated learn report
-  lesson-pr.json        lesson pull request report
-  lesson-pr.raw.txt     full lesson pull request reply
+  state.json            phase, round, sweAgentId, baseSha, workdir, pending defects, prUrl, qePassed, hangRetries, current spin paths
+  config.json           resolved run config
+  agents/
+    swe/01-implement/
+      prompt.txt        prompt for this Task spin
+      reply.txt         full reply written by the parent chat
+      defects.json      defect snapshot given to a fix spin
+      original-prompt.txt  original prompt, kept during hang recovery
+      prompt-hang-N.txt hang-recovery prompt
+      hang-report.json  hang report written by the parent chat
+      hang-N.json       copy of the hang report that triggered recovery N
+      watch-state.json  hang-check snapshot for this spin
+    qe/01-round-1/
+      prompt.txt
+      reply.txt
+      report.json       validated QE report
+      static.json       static-check findings for this round
+      pending-defects.json
+    qe/02-round-1-reformat/
+    pr/01-raise/
+    ci/01-round-1/
+    closeout/01-run/
+    learn/01-propose/
+    learn/02-raise-pr/
 <repo>.worktrees/<id>/  git worktree on branch story/<id> (worktree mode)
 <repo>.worktrees/status-<id>/  git worktree on branch story-status/<id>
 <repo>.worktrees/lessons-<id>/  git worktree on branch crew/lessons-<id>
 ```
+
+Each Task spin gets the next numbered folder under `agents/<role>/`. The driver writes new files only. If a name already exists, it adds a numeric suffix instead of replacing the file. Hang recovery stays in the same spin folder and writes new hang and prompt files. A reformat or retry starts a new spin folder. Older runs may still have the previous flat files at the run root; `--resume` still reads those.
+
+The parent chat writes the Task reply to JSON `replyFile` and a hang report to JSON `hangReportFile`. Watch and stop scripts take JSON `spinDir` as `--run-dir`.
 
 `state.phase` is one of `implementing`, `verifying`, `fixing`, `raising-pr`, `checking-ci`, `fixing-ci`, `awaiting-merge-confirm`, `closing-out`, `learning`, `raising-lesson-pr`, `done`. `--resume` re-enters at the phase on disk. After closeout, `--resume` re-enters learn without merging again. The software-engineer Task agent is resumed with the id in `sweAgentId`. Each QE round, the PR agent, each CI round, the CLOSEOUT agent, and each LEARN spin are new Task agents in this chat.
 
@@ -275,8 +283,12 @@ The driver stdout is one JSON object:
   "label": "SWE:implement",
   "role": "SWE | QE | PR | CI | CLOSEOUT | LEARN",
   "model": "grok-4.7-high",
-  "promptFile": ".../prompt.txt",
+  "promptFile": ".../agents/swe/01-implement/prompt.txt",
+  "replyFile": ".../agents/swe/01-implement/reply.txt",
+  "hangReportFile": ".../agents/swe/01-implement/hang-report.json",
+  "spinDir": ".../agents/swe/01-implement",
   "workdir": "...",
+  "runDir": ".../.story-loop/runs/US-07",
   "resume": null,
   "session": "resume",
   "writes": "true",

@@ -36,7 +36,7 @@ The crew roster is the source of truth for each role. The driver reads [crew/ros
 13. **Round limit.** If QE still fails at `--max-rounds`, do not mark Done, commit the work, and start the PR agent with remaining defects in the prompt. That agent must list every defect in the PR body. CI is still checked and fixed. This PR is never merged.
 14. **Lessons.** After a successful closeout, or after a round-limit publish, the driver creates a worktree on `crew/lessons-<id>` from the default branch and starts LEARN. LEARN returns a lesson JSON report. `NONE` skips the lesson pull request. `PROPOSE` appends accepted bullets to `.story-loop.crew/<role>.md` and opens a pull request into the default branch. Skip with `--no-learn`. `--no-pr` also skips learn unless `--learn` is set and `GH_TOKEN` is present. The lesson pull request is never merged.
 
-State and QE reports live in `<repo>/.story-loop/runs/<id>/` (added to `.git/info/exclude`, never committed).
+State lives in `<repo>/.story-loop/runs/<id>/`. Each Task spin writes its prompt, reply, report, hang files, and watch state under `agents/<role>/<nn>-<slug>/` in that run directory. Those files are added to `.git/info/exclude` and never committed. A later spin never overwrites an earlier spin's files.
 
 ## Usage
 
@@ -110,14 +110,16 @@ When `watch` is true, stay in this turn and inspect the running agent every `wat
 1. Record the Task agent id, the start time, and the background output path.
 2. Wait `watchInterval` seconds, then run:
    ```bash
-   bash <watchScript> --workdir <workdir> --run-dir <runDir> --role <role> --agent-id <id> --started-at <epoch> --stall-timeout <stallTimeout> --command-timeout <commandTimeout> --ci-timeout <ciTimeout> [--terminals-dir <cursor-terminals-dir>]
+   bash <watchScript> --workdir <workdir> --run-dir <spinDir> --role <role> --agent-id <id> --started-at <epoch> --stall-timeout <stallTimeout> --command-timeout <commandTimeout> --ci-timeout <ciTimeout> [--terminals-dir <cursor-terminals-dir>]
    ```
-   Pass `--reset` on the first check of a spin. Read the JSON `decision`.
+   Pass `--reset` on the first check of a spin. Read the JSON `decision`. Use JSON `spinDir` so this spin's `watch-state.json` stays in that spin folder.
 3. `wait`: the agent is progressing, or CI is still polling checks. Check again.
 4. `inspect`: read the watch JSON, the subagent transcript tail, running terminals, and workdir processes. If the current command is a long but healthy job (tests still printing, CI still polling, files still changing), keep waiting. If it is hung, looping, waiting on stdin, or retrying the same command with no fix, treat it as `stop`.
-5. `stop`: interrupt that Task (`resume` the agent id, `interrupt`: true, prompt: stop the hung command and wait). Run `bash <stopScript> --workdir <workdir> --run-dir <runDir> [--terminals-dir ...]`. Write the watch JSON to `<runDir>/hang-report.json`. Re-run the driver with the same story argument and flags, plus `--agent-hung <runDir>/hang-report.json --agent-id <id>`. Then start the recovery spin from the new stdout JSON. The same agent is resumed with a hang-recovery prompt: fix the cause, then retry the original task.
-6. When the Task finishes, write the full reply text to `<runDir>/last-reply.txt` and re-run the driver with `--agent-reply <runDir>/last-reply.txt --agent-id <id>`.
+5. `stop`: interrupt that Task (`resume` the agent id, `interrupt`: true, prompt: stop the hung command and wait). Run `bash <stopScript> --workdir <workdir> --run-dir <spinDir> [--terminals-dir ...]`. Write the watch JSON to JSON `hangReportFile`. Re-run the driver with the same story argument and flags, plus `--agent-hung <hangReportFile> --agent-id <id>`. Then start the recovery spin from the new stdout JSON. The same agent is resumed with a hang-recovery prompt: fix the cause, then retry the original task.
+6. When the Task finishes, write the full reply text to JSON `replyFile` and re-run the driver with `--agent-reply <replyFile> --agent-id <id>`.
 7. Repeat until `action` is `done` or `stop`.
+
+Write each reply to JSON `replyFile` and each hang report to JSON `hangReportFile`. Those paths belong to the current spin folder.
 
 CI waiting on GitHub checks is expected until `--merge-timeout`. CLOSEOUT waiting on `merge.py` is expected for the same timeout. Do not stop a CI or CLOSEOUT agent only because `gh` is still running. Stop it when the agent itself is idle, looping, or past that timeout with no progress.
 
@@ -208,12 +210,12 @@ Progress streams to stderr. Stdout is one JSON object. Exit codes:
 
 When the driver ends, report:
 
-1. The exit code and `qePassed`. If `qePassed` is false, say QE did not pass and list remaining defects from the JSON or `.story-loop/runs/<id>/qe-round-N.json`. Never describe those as passed.
+1. The exit code and `qePassed`. If `qePassed` is false, say QE did not pass and list remaining defects from the JSON or the latest QE `report.json` under `.story-loop/runs/<id>/agents/qe/`. Never describe those as passed.
 2. Round count and, per round, the QE verdict and blocking defects.
 3. Any `unverifiable` criteria with the reason.
-4. Whether CI passed, and any remaining CI failures from `.story-loop/runs/<id>/ci-round-N.json`. Whether a human still needs to confirm merge (`awaitingHumanConfirm`). Whether closeout finished (`merged`, `closeout.json`). The pull request URL (from `[PR]` or `.story-loop/runs/<id>/pr.json`). If `--no-pr`, say where the work is: branch `story/<id>` and the worktree path, with `git diff <base>..story/<id>` to review.
+4. Whether CI passed, and any remaining CI failures from the latest CI `report.json` under `.story-loop/runs/<id>/agents/ci/`. Whether a human still needs to confirm merge (`awaitingHumanConfirm`). Whether closeout finished (`merged`, and the CLOSEOUT `report.json` under `.story-loop/runs/<id>/agents/closeout/`). The pull request URL (from `[PR]` or the PR `report.json` under `.story-loop/runs/<id>/agents/pr/`). If `--no-pr`, say where the work is: branch `story/<id>` and the worktree path, with `git diff <base>..story/<id>` to review.
 5. The LEARN verdict, and the lesson pull request URL if one was opened. Say that a person reviews that pull request. Never merge it.
-6. For exit 3, the gate id and what the user must decide. For exit 2, whether QE or CI tampered, the PR failed, LEARN edited files outside `.story-loop.crew/`, or a Task agent stayed hung after the hang retries, and the options: raise `--max-rounds` and `--resume`, fix by hand then `--qe-only`, `--resume` to retry the PR, CI check, or lesson step, or stop. If a hang stopped the run, name the last command and the hang report under `.story-loop/runs/<id>/`.
+6. For exit 3, the gate id and what the user must decide. For exit 2, whether QE or CI tampered, the PR failed, LEARN edited files outside `.story-loop.crew/`, or a Task agent stayed hung after the hang retries, and the options: raise `--max-rounds` and `--resume`, fix by hand then `--qe-only`, `--resume` to retry the PR, CI check, or lesson step, or stop. If a hang stopped the run, name the last command and the hang report under that spin folder in `.story-loop/runs/<id>/agents/`.
 
 Link each subagent as `[SWE](id)`, `[QE](id)`, `[PR](id)`, `[CI](id)`, `[CLOSEOUT](id)`, `[LEARN](id)` using the Task agent ids. Do not merge or delete the worktree yourself; the CLOSEOUT agent does that after a human confirms. The PR agent pushes the story branch; do not push a second time yourself. Do not merge the lesson pull request. When the driver stops with `awaitingHumanConfirm`, ask the human. Do not pass `--confirm-merge` until they confirm.
 
@@ -237,11 +239,11 @@ Link each subagent as `[SWE](id)`, `[QE](id)`, `[PR](id)`, `[CI](id)`, `[CLOSEOU
 - **`working tree has uncommitted changes`**: worktree mode starts from HEAD. Commit or stash, or use `--in-place` (with `--allow-dirty` or `--qe-only`).
 - **`state already exists`**: use `--resume`, or delete `.story-loop/runs/<id>/` to start over.
 - **`QE round N changed tracked files`**: QE broke its read-only rule. Inspect `git diff`, undo, and `--resume`.
-- **`QE gave no valid report`**: the raw reply is saved as `qe-round-N.raw.txt`.
-- **`PR agent gave no valid report`**: the raw reply is saved as `pr.raw.txt`.
-- **`CI agent gave no valid report`**: the raw reply is saved as `ci-round-N.raw.txt`.
-- **`LEARN agent gave no valid report`**: the raw reply is saved as `learn.raw.txt`.
-- **`CLOSEOUT agent gave no valid report`**: the raw reply is saved as `closeout.raw.txt`.
+- **`QE gave no valid report`**: the raw reply is saved as `reply.txt` in that QE spin folder under `.story-loop/runs/<id>/agents/qe/`.
+- **`PR agent gave no valid report`**: the raw reply is saved as `reply.txt` in that PR spin folder under `.story-loop/runs/<id>/agents/pr/`.
+- **`CI agent gave no valid report`**: the raw reply is saved as `reply.txt` in that CI spin folder under `.story-loop/runs/<id>/agents/ci/`.
+- **`LEARN agent gave no valid report`**: the raw reply is saved as `reply.txt` in that LEARN spin folder under `.story-loop/runs/<id>/agents/learn/`.
+- **`CLOSEOUT agent gave no valid report`**: the raw reply is saved as `reply.txt` in that CLOSEOUT spin folder under `.story-loop/runs/<id>/agents/closeout/`.
 - **`awaitingHumanConfirm`**: ask the human to confirm merge. After they confirm, `--resume --confirm-merge`.
 - **`story-closeout skill is not installed`**: install `story-closeout` next to this skill, then `--resume --confirm-merge`.
 - **`learn worktree changed paths outside .story-loop.crew/`**: LEARN or the lesson publish step edited product files. Inspect the lesson worktree, undo, and `--resume`.
@@ -250,6 +252,6 @@ Link each subagent as `[SWE](id)`, `[QE](id)`, `[PR](id)`, `[CI](id)`, `[CLOSEOU
 - **`CI still failing after N fix round(s)`**: raise `--max-rounds` and `--resume`, or fix the branch by hand and `--resume`.
 - **Tests inside the worktree fail on missing modules**: the worktree has no `node_modules`. The SWE installs dependencies as part of its work; if QE reports missing tooling, add the install command to `verifyCommands`.
 - **Unit tests fail after SWE implements or fixes**: resume the same SWE agent and have it fix the failures. SWE must not finish while a unit test that should pass is failing.
-- **A Task agent runs with no progress**: follow the watch loop. Inspect the last command and output, stop the hung process, pass `--agent-hung`, and resume that agent to fix and retry. If the driver stops after `maxHangRetries`, inspect `hang-N.json` and `--resume`.
+- **A Task agent runs with no progress**: follow the watch loop. Inspect the last command and output, stop the hung process, pass `--agent-hung`, and resume that agent to fix and retry. If the driver stops after `maxHangRetries`, inspect `hang-N.json` in that spin folder and `--resume`.
 - **A live npm or node command sits on a warning and never exits**: treat it as hung once `stallTimeout` or `commandTimeout` is reached with no new output. Stop it, fix the request or the wait, then retry.
 - **Pull request CI fails after the PR is opened**: the CI agent reports the failing checks. The same SWE agent fixes them. Do not mark the run passed while CI is red.

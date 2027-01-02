@@ -3,7 +3,9 @@
 # look closer, or stop a hung run. Prints one JSON object on stdout.
 #
 # Usage:
-#   watch-agent.sh --workdir <dir> --run-dir <dir> [options]
+#   watch-agent.sh --workdir <dir> --run-dir <spin-dir> [options]
+# Pass the spin directory from the driver JSON so watch-state.json stays
+# with that Task spin and does not replace another agent's watch state.
 #
 # Options:
 #   --role SWE|QE|PR|CI|LEARN|CLOSEOUT

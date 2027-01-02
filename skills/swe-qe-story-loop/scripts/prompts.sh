@@ -225,6 +225,7 @@ Merge method: ${merge_method}
 Merge timeout: ${merge_timeout} seconds
 Run evidence: ${run_dir}
 QE report: ${qe_report}
+Agent communication files for this run live under agents/<role>/<nn>-<slug>/ in the run evidence directory.
 
 The working directory above is the asset repository root. You may also run commands in the story worktree and in the status worktree named by prepare-status-worktree.sh. Do not edit any other checkout.
 
@@ -512,7 +513,7 @@ storyloop_learn_prompt() {
 You extract reusable lessons from the finished story run for ${story_id}.
 
 Evidence directory: ${run_dir}
-Read the run files there, including state.json, QE reports, CI reports, the pull request report, and any hang reports. Do not invent evidence.
+Read state.json at the evidence root. Agent communication files live under agents/<role>/<nn>-<slug>/, including prompt.txt, reply.txt, report.json, hang reports, and defect snapshots. Older runs may still keep reports at the evidence root. Read the QE reports, CI reports, the pull request report, and any hang reports. Do not invent evidence.
 
 Rules for you:
 - Do not edit any file in this step. Return the lesson proposal in your reply.

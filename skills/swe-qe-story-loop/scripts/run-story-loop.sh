@@ -358,7 +358,7 @@ if [ "$DRY_RUN" = 1 ]; then
   storyloop_ci_prompt "<workdir>" "$STORY_ID" "$STORY_FILE" "https://github.com/owner/repo/pull/N" "story/$STORY_ID" "$MERGE_TIMEOUT" "$CONFIG_JSON" 1 "$PR_SKILL"
   echo
   echo "=== CLOSEOUT prompt (after human confirms merge) ==="
-  storyloop_closeout_prompt "<repo>" "$STORY_ID" "$STORY_FILE" "$CONFIG_JSON" "https://github.com/owner/repo/pull/N" "<verified-sha>" "<workdir>" "story/$STORY_ID" "${CLOSEOUT_SKILL:-<story-closeout>}" "$PR_SKILL" "$MERGE_METHOD" "$MERGE_TIMEOUT" "$ALLOW_NO_CHECKS" "<repo>/.story-loop/runs/$STORY_ID" "<repo>/.story-loop/runs/$STORY_ID/qe-round-1.json"
+  storyloop_closeout_prompt "<repo>" "$STORY_ID" "$STORY_FILE" "$CONFIG_JSON" "https://github.com/owner/repo/pull/N" "<verified-sha>" "<workdir>" "story/$STORY_ID" "${CLOSEOUT_SKILL:-<story-closeout>}" "$PR_SKILL" "$MERGE_METHOD" "$MERGE_TIMEOUT" "$ALLOW_NO_CHECKS" "<repo>/.story-loop/runs/$STORY_ID" "<repo>/.story-loop/runs/$STORY_ID/agents/qe/01-round-1/report.json"
   echo
   echo "=== LEARN prompt (after the feature loop) ==="
   storyloop_learn_prompt "<learn-workdir>" "$STORY_ID" "<repo>/.story-loop/runs/$STORY_ID" "$CONFIG_JSON"
@@ -389,6 +389,10 @@ CI_ROUND=0
 CI_TRACKED=""
 CI_FIX_ROUND=0
 HANG_RETRIES=0
+CURRENT_SPIN_DIR=""
+CURRENT_PROMPT_FILE=""
+CURRENT_REPLY_FILE=""
+CURRENT_HANG_REPORT=""
 LEARN_WORKDIR=""
 LEARN_BRANCH=""
 LEARN_BASE=""
@@ -410,6 +414,10 @@ load_state_vars() {
   CI_TRACKED="$(storyloop_json_get "$STATE_PATH" ciTracked)"
   CI_FIX_ROUND="$(storyloop_json_get "$STATE_PATH" ciFixRound)"
   HANG_RETRIES="$(storyloop_json_get "$STATE_PATH" hangRetries)"
+  CURRENT_SPIN_DIR="$(storyloop_json_get "$STATE_PATH" currentSpinDir)"
+  CURRENT_PROMPT_FILE="$(storyloop_json_get "$STATE_PATH" currentPromptFile)"
+  CURRENT_REPLY_FILE="$(storyloop_json_get "$STATE_PATH" currentReplyFile)"
+  CURRENT_HANG_REPORT="$(storyloop_json_get "$STATE_PATH" currentHangReportFile)"
   LEARN_WORKDIR="$(storyloop_json_get "$STATE_PATH" learnWorkdir)"
   LEARN_BRANCH="$(storyloop_json_get "$STATE_PATH" learnBranch)"
   LEARN_BASE="$(storyloop_json_get "$STATE_PATH" learnBase)"
@@ -437,6 +445,217 @@ active_workdir() {
   printf '%s' "$WORKDIR"
 }
 
+spin_role_key() {
+  case "$1" in
+    SWE:*) echo swe ;;
+    QE:*) echo qe ;;
+    PR:*) echo pr ;;
+    CI:*) echo ci ;;
+    LEARN:*) echo learn ;;
+    CLOSEOUT:*) echo closeout ;;
+    *) echo swe ;;
+  esac
+}
+
+spin_slug() {
+  local label="$1"
+  label="${label#*:}"
+  printf '%s' "$label" | tr ':' '-'
+}
+
+unique_path() {
+  local path="$1" dir base stem ext n candidate
+  if [ ! -e "$path" ]; then
+    printf '%s' "$path"
+    return
+  fi
+  dir="$(dirname "$path")"
+  base="$(basename "$path")"
+  case "$base" in
+    *.*) stem="${base%.*}"; ext=".${base##*.}" ;;
+    *) stem="$base"; ext="" ;;
+  esac
+  n=2
+  while :; do
+    candidate="$dir/${stem}-${n}${ext}"
+    if [ ! -e "$candidate" ]; then
+      printf '%s' "$candidate"
+      return
+    fi
+    n=$((n + 1))
+  done
+}
+
+write_new_file() {
+  local dest="$1"
+  dest="$(unique_path "$dest")"
+  cat > "$dest"
+  printf '%s' "$dest"
+}
+
+copy_new_file() {
+  local src="$1" dest="$2"
+  dest="$(unique_path "$dest")"
+  cp "$src" "$dest"
+  printf '%s' "$dest"
+}
+
+begin_spin() {
+  local label="$1" role slug seq dir
+  role="$(spin_role_key "$label")"
+  slug="$(spin_slug "$label")"
+  mkdir -p "$RUN_DIR/agents/$role"
+  seq="$(python3 - "$RUN_DIR/agents/$role" <<'PY'
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+nums = []
+if root.is_dir():
+    for path in root.iterdir():
+        if path.is_dir():
+            prefix = path.name.split("-", 1)[0]
+            if prefix.isdigit():
+                nums.append(int(prefix))
+print((max(nums) if nums else 0) + 1)
+PY
+)"
+  dir="$RUN_DIR/agents/$role/$(printf '%02d' "$seq")-$slug"
+  if [ -e "$dir" ]; then
+    emit_stop "$EXIT_FAILED" "spin folder already exists: $dir"
+  fi
+  mkdir -p "$dir"
+  save_patch "$(python3 - "$dir" "$label" <<'PY'
+import json, sys
+spin, label = sys.argv[1:3]
+print(json.dumps({
+    "currentSpinDir": spin,
+    "currentSpinLabel": label,
+    "currentPromptFile": spin + "/prompt.txt",
+    "currentReplyFile": spin + "/reply.txt",
+    "currentHangReportFile": spin + "/hang-report.json",
+}))
+PY
+)"
+}
+
+current_prompt_file() {
+  if [ -n "$CURRENT_PROMPT_FILE" ]; then
+    printf '%s' "$CURRENT_PROMPT_FILE"
+    return
+  fi
+  printf '%s' "$RUN_DIR/prompt.txt"
+}
+
+current_spin_dir() {
+  if [ -n "$CURRENT_SPIN_DIR" ]; then
+    printf '%s' "$CURRENT_SPIN_DIR"
+    return
+  fi
+  printf '%s' "$RUN_DIR"
+}
+
+ensure_spin_dir() {
+  if [ -n "$CURRENT_SPIN_DIR" ] && [ -d "$CURRENT_SPIN_DIR" ]; then
+    return
+  fi
+  begin_spin "$AWAITING"
+  if [ -f "$RUN_DIR/prompt.txt" ] && [ ! -f "$(current_spin_dir)/prompt.txt" ]; then
+    copy_new_file "$RUN_DIR/prompt.txt" "$(current_spin_dir)/prompt.txt" >/dev/null
+  fi
+}
+
+save_spin_reply() {
+  local dest src_real dest_real
+  dest="${CURRENT_REPLY_FILE:-$(current_spin_dir)/reply.txt}"
+  src_real="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$AGENT_REPLY")"
+  dest_real="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$dest")"
+  if [ -f "$dest" ] && [ "$src_real" = "$dest_real" ]; then
+    :
+  elif [ -f "$dest" ]; then
+    dest="$(copy_new_file "$AGENT_REPLY" "$dest")"
+  else
+    mkdir -p "$(dirname "$dest")"
+    cp "$AGENT_REPLY" "$dest"
+  fi
+  save_patch "$(python3 - "$dest" <<'PY'
+import json, sys
+print(json.dumps({"currentReplyFile": sys.argv[1]}))
+PY
+)"
+  printf '%s' "$dest"
+}
+
+latest_named_file() {
+  local role="$1" name="$2" legacy="${3:-}" slug_prefix="${4:-}"
+  python3 - "$RUN_DIR" "$role" "$name" "$legacy" "$slug_prefix" <<'PY'
+from pathlib import Path
+import sys
+run, role, name, legacy, slug_prefix = sys.argv[1:6]
+root = Path(run) / "agents" / role
+found = []
+if root.is_dir():
+    for folder in root.iterdir():
+        if not folder.is_dir():
+            continue
+        slug = folder.name.split("-", 1)[-1]
+        if slug_prefix and not (slug == slug_prefix or slug.startswith(slug_prefix + "-")):
+            continue
+        path = folder / name
+        if path.is_file():
+            found.append(path)
+if found:
+    def sort_key(path):
+        prefix = path.parent.name.split("-", 1)[0]
+        return (int(prefix) if prefix.isdigit() else 0, path.parent.name, path.name)
+    found.sort(key=sort_key)
+    print(found[-1])
+elif legacy and Path(legacy).is_file():
+    print(legacy)
+PY
+}
+
+write_spin_plain_report() {
+  local src="$1" dest
+  dest="$(unique_path "$(current_spin_dir)/report.json")"
+  cp "$src" "$dest"
+  printf '%s' "$dest"
+}
+
+write_spin_report() {
+  local parsed="$1" dest
+  dest="$(unique_path "$(current_spin_dir)/report.json")"
+  python3 -c 'import json,sys; json.dump(json.load(open(sys.argv[1]))["report"], open(sys.argv[2],"w"), indent=2)' "$parsed" "$dest"
+  printf '%s' "$dest"
+}
+
+qe_artifact_for_round() {
+  local round="$1" name="$2" legacy="$3"
+  python3 - "$RUN_DIR" "$round" "$name" "$legacy" <<'PY'
+from pathlib import Path
+import sys
+run, round_, name, legacy = sys.argv[1:5]
+root = Path(run) / "agents" / "qe"
+found = []
+if root.is_dir():
+    for path in root.iterdir():
+        if not path.is_dir():
+            continue
+        slug = path.name.split("-", 1)[-1]
+        if slug == f"round-{round_}" or slug == f"round-{round_}-reformat":
+            candidate = path / name
+            if candidate.is_file():
+                found.append(candidate)
+if found:
+    def sort_key(path):
+        prefix = path.parent.name.split("-", 1)[0]
+        return (int(prefix) if prefix.isdigit() else 0, path.parent.name, path.name)
+    found.sort(key=sort_key)
+    print(found[-1])
+elif legacy and Path(legacy).is_file():
+    print(legacy)
+PY
+}
+
 save_patch() {
   local patch="$RUN_DIR/state-patch.json"
   printf '%s\n' "$1" > "$patch"
@@ -459,7 +678,7 @@ emit_done() {
   local qe_passed remaining
   qe_passed="$(storyloop_json_get "$STATE_PATH" qePassed)"
   [ -n "$qe_passed" ] || qe_passed="true"
-  remaining="$RUN_DIR/pending-defects.json"
+  remaining="$(latest_named_file qe pending-defects.json "$RUN_DIR/pending-defects.json")"
   if [ "$qe_passed" = "true" ]; then
     storyloop_log "[DONE] $STORY_ID passed QE in round $ROUND"
   else
@@ -527,20 +746,30 @@ spin_resume_for() {
 
 emit_spin() {
   local label="$1" role="$2" model="$3" resume="${4:-}"
-  local role_lc session writes
+  local role_lc session writes prompt_file reply_file hang_file spin_comm
   role_lc="$(crew_role_key "$role")"
   session="$(crew_field "$role_lc" session)"
   writes="$(crew_field "$role_lc" writes)"
   local spin_dir
   spin_dir="$(active_workdir)"
-  python3 - "$label" "$role" "$model" "$resume" "$RUN_DIR/prompt.txt" "$spin_dir" "$RUN_DIR" "$STATE_PATH" \
+  prompt_file="$(current_prompt_file)"
+  spin_comm="$(current_spin_dir)"
+  reply_file="$(unique_path "$spin_comm/reply.txt")"
+  hang_file="$(unique_path "$spin_comm/hang-report.json")"
+  save_patch "$(python3 - "$reply_file" "$hang_file" <<'PY'
+import json, sys
+print(json.dumps({"currentReplyFile": sys.argv[1], "currentHangReportFile": sys.argv[2]}))
+PY
+)"
+  python3 - "$label" "$role" "$model" "$resume" "$prompt_file" "$spin_dir" "$RUN_DIR" "$STATE_PATH" \
     "$NO_WATCH" "$WATCH_INTERVAL" "$STALL_TIMEOUT" "$COMMAND_TIMEOUT" "$MAX_HANG_RETRIES" \
     "$SCRIPT_DIR/watch-agent.sh" "$SCRIPT_DIR/stop-hung.sh" "$MERGE_TIMEOUT" "$HANG_RETRIES" \
-    "$session" "$writes" <<'PY'
+    "$session" "$writes" "$reply_file" "$hang_file" "$spin_comm" <<'PY'
 import json, sys
 (label, role, model, resume, prompt, workdir, rundir, state,
  no_watch, watch_interval, stall_timeout, command_timeout, max_hang_retries,
- watch_script, stop_script, merge_timeout, hang_retries, session, writes) = sys.argv[1:20]
+ watch_script, stop_script, merge_timeout, hang_retries, session, writes,
+ reply, hang_report, spin_comm) = sys.argv[1:23]
 watch = no_watch != "1"
 json.dump({
     "action": "spin",
@@ -548,6 +777,9 @@ json.dump({
     "role": role,
     "model": model,
     "promptFile": prompt,
+    "replyFile": reply,
+    "hangReportFile": hang_report,
+    "spinDir": spin_comm,
     "workdir": workdir,
     "resume": resume or None,
     "session": session,
@@ -571,7 +803,7 @@ print()
 PY
   storyloop_log "[$label] model=$model"
   [ -n "$resume" ] && storyloop_log "[$label] resume=$resume"
-  [ "$QUIET" = 1 ] || storyloop_log "[$label] prompt=$RUN_DIR/prompt.txt workdir=$(active_workdir)"
+  [ "$QUIET" = 1 ] || storyloop_log "[$label] prompt=$prompt_file workdir=$(active_workdir)"
   exit "$EXIT_PASS"
 }
 
@@ -617,12 +849,13 @@ resume_for_awaiting() {
 }
 
 recover_hung_agent() {
-  local label="$AWAITING" role model resume next hang_copy
+  local label="$AWAITING" role model resume next hang_copy spin original recover_prompt
   [ -n "$label" ] || emit_stop "$EXIT_STARTUP" "got --agent-hung but nothing is awaiting"
   [ -n "$AGENT_ID" ] || emit_stop "$EXIT_STARTUP" "--agent-id is required with --agent-hung"
+  ensure_spin_dir
   next=$((HANG_RETRIES + 1))
-  hang_copy="$RUN_DIR/hang-$next.json"
-  cp "$AGENT_HUNG" "$hang_copy"
+  spin="$(current_spin_dir)"
+  hang_copy="$(copy_new_file "$AGENT_HUNG" "$spin/hang-$next.json")"
   if [ "$next" -gt "$MAX_HANG_RETRIES" ]; then
     save_patch "$(python3 - "$next" "$AGENT_ID" <<'PY'
 import json, sys
@@ -631,15 +864,21 @@ PY
 )"
     emit_stop "$EXIT_FAILED" "agent $label stayed hung after $MAX_HANG_RETRIES recoveries. See $hang_copy. Inspect the workdir, then --resume."
   fi
-  if [ ! -f "$RUN_DIR/original-prompt.txt" ]; then
-    cp "$RUN_DIR/prompt.txt" "$RUN_DIR/original-prompt.txt"
+  original="$spin/original-prompt.txt"
+  if [ ! -f "$original" ]; then
+    if [ -f "$spin/prompt.txt" ]; then
+      copy_new_file "$spin/prompt.txt" "$original" >/dev/null
+    elif [ -f "$RUN_DIR/prompt.txt" ]; then
+      copy_new_file "$RUN_DIR/prompt.txt" "$original" >/dev/null
+    fi
   fi
   role="$(role_for_awaiting "$label")"
-  storyloop_hang_recover_prompt "$(active_workdir)" "$role" "$hang_copy" "$RUN_DIR/original-prompt.txt" > "$RUN_DIR/prompt.txt"
-  save_patch "$(python3 - "$AGENT_ID" "$next" "$role" <<'PY'
+  recover_prompt="$(unique_path "$spin/prompt-hang-$next.txt")"
+  storyloop_hang_recover_prompt "$(active_workdir)" "$role" "$hang_copy" "$original" > "$recover_prompt"
+  save_patch "$(python3 - "$AGENT_ID" "$next" "$role" "$recover_prompt" <<'PY'
 import json, sys
-agent, retries, role = sys.argv[1:4]
-patch = {"lastAgentId": agent, "hangRetries": int(retries)}
+agent, retries, role, prompt = sys.argv[1:5]
+patch = {"lastAgentId": agent, "hangRetries": int(retries), "currentPromptFile": prompt}
 if role == "SWE":
     patch["sweAgentId"] = agent
 print(json.dumps(patch))
@@ -652,23 +891,39 @@ PY
 }
 
 reset_hang_state() {
-  rm -f "$RUN_DIR/original-prompt.txt" "$RUN_DIR/watch-state.json"
   save_patch '{"hangRetries":0}'
 }
 
+write_spin_prompt() {
+  local dest
+  dest="$(current_prompt_file)"
+  dest="$(unique_path "$dest")"
+  cat > "$dest"
+  if [ "$dest" != "$(current_prompt_file)" ]; then
+    save_patch "$(python3 - "$dest" <<'PY'
+import json, sys
+print(json.dumps({"currentPromptFile": sys.argv[1]}))
+PY
+)"
+  fi
+}
+
 write_and_spin_swe() {
-  local label="$1" kind="$2"
+  local label="$1" kind="$2" defects
   reset_hang_state
+  begin_spin "$label"
   if [ "$kind" = "implement" ]; then
-    storyloop_swe_implement_prompt "$WORKDIR" "$STORY_ID" "$STORY_FILE" "$CONFIG_JSON" > "$RUN_DIR/prompt.txt"
+    storyloop_swe_implement_prompt "$WORKDIR" "$STORY_ID" "$STORY_FILE" "$CONFIG_JSON" | write_spin_prompt
   elif [ "$kind" = "continue" ]; then
-    storyloop_swe_continue_prompt "$WORKDIR" "$STORY_ID" "$STORY_FILE" "$CONFIG_JSON" > "$RUN_DIR/prompt.txt"
+    storyloop_swe_continue_prompt "$WORKDIR" "$STORY_ID" "$STORY_FILE" "$CONFIG_JSON" | write_spin_prompt
   elif [ "$kind" = "fix" ]; then
-    storyloop_json_get "$STATE_PATH" pendingDefects > "$RUN_DIR/pending-defects.json"
-    storyloop_swe_fix_prompt "$WORKDIR" "$STORY_ID" "$STORY_FILE" "$ROUND" "$RUN_DIR/pending-defects.json" "$CONFIG_JSON" > "$RUN_DIR/prompt.txt"
+    defects="$(unique_path "$(current_spin_dir)/defects.json")"
+    storyloop_json_get "$STATE_PATH" pendingDefects > "$defects"
+    storyloop_swe_fix_prompt "$WORKDIR" "$STORY_ID" "$STORY_FILE" "$ROUND" "$defects" "$CONFIG_JSON" | write_spin_prompt
   else
-    storyloop_json_get "$STATE_PATH" pendingDefects > "$RUN_DIR/pending-defects.json"
-    storyloop_swe_ci_fix_prompt "$WORKDIR" "$STORY_ID" "$STORY_FILE" "$CI_FIX_ROUND" "$RUN_DIR/pending-defects.json" "$CONFIG_JSON" "$PR_URL" > "$RUN_DIR/prompt.txt"
+    defects="$(unique_path "$(current_spin_dir)/defects.json")"
+    storyloop_json_get "$STATE_PATH" pendingDefects > "$defects"
+    storyloop_swe_ci_fix_prompt "$WORKDIR" "$STORY_ID" "$STORY_FILE" "$CI_FIX_ROUND" "$defects" "$CONFIG_JSON" "$PR_URL" | write_spin_prompt
   fi
   save_patch "$(python3 - "$label" <<'PY'
 import json, sys
@@ -679,10 +934,11 @@ PY
 }
 
 write_and_spin_qe() {
-  local round="$1" reformat="${2:-}"
+  local round="$1" reformat="${2:-}" static_file
   reset_hang_state
   if [ -n "$reformat" ]; then
-    storyloop_qe_reformat_prompt "$WORKDIR" > "$RUN_DIR/prompt.txt"
+    begin_spin "QE:round-$round:reformat"
+    storyloop_qe_reformat_prompt "$WORKDIR" | write_spin_prompt
     save_patch "$(python3 - "$round" <<'PY'
 import json, sys
 print(json.dumps({"awaiting": "QE:round-%s:reformat" % sys.argv[1]}))
@@ -690,20 +946,22 @@ PY
 )"
     emit_spin "QE:round-$round:reformat" "QE" "$QE_MODEL" "$(spin_resume_for qe reformat)"
   fi
-  storyloop_py static_checks "$WORKDIR" "$BASE_SHA" "$CONFIG_JSON" > "$RUN_DIR/static-round-$round.json"
+  begin_spin "QE:round-$round"
+  static_file="$(unique_path "$(current_spin_dir)/static.json")"
+  storyloop_py static_checks "$WORKDIR" "$BASE_SHA" "$CONFIG_JSON" > "$static_file"
   local n
-  n="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))))' "$RUN_DIR/static-round-$round.json")"
+  n="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))))' "$static_file")"
   storyloop_log "[Static] $n violation(s)"
   local tracked=""
   if [ "$(crew_field qe writes)" = "false" ]; then
     tracked="$(storyloop_fingerprint "$WORKDIR" | awk '{print $1}')"
   fi
-  save_patch "$(python3 - "$tracked" "$round" <<'PY'
+  save_patch "$(python3 - "$tracked" "$round" "$static_file" <<'PY'
 import json, sys
-print(json.dumps({"qeTracked": sys.argv[1], "awaiting": "QE:round-%s" % sys.argv[2]}))
+print(json.dumps({"qeTracked": sys.argv[1], "awaiting": "QE:round-%s" % sys.argv[2], "currentStaticFile": sys.argv[3]}))
 PY
 )"
-  storyloop_qe_prompt "$WORKDIR" "$STORY_ID" "$STORY_FILE" "$CONFIG_JSON" "$BASE_SHA" "$round" "$RUN_DIR/static-round-$round.json" > "$RUN_DIR/prompt.txt"
+  storyloop_qe_prompt "$WORKDIR" "$STORY_ID" "$STORY_FILE" "$CONFIG_JSON" "$BASE_SHA" "$round" "$static_file" | write_spin_prompt
   emit_spin "QE:round-$round" "QE" "$QE_MODEL" "$(spin_resume_for qe)"
 }
 
@@ -721,7 +979,6 @@ commit_story_work() {
 enter_exhausted_publish() {
   storyloop_log "[runner] $STORY_ID still failing after $ROUND QE round(s); opening a PR that lists remaining defects"
   save_patch '{"qePassed": false, "awaiting": ""}'
-  storyloop_json_get "$STATE_PATH" pendingDefects > "$RUN_DIR/pending-defects.json"
   commit_story_work "$STORY_ID: implementation after $ROUND QE rounds (remaining defects)"
   if [ "$(storyloop_json_get "$STATE_PATH" raisePr)" = "true" ]; then
     save_patch '{"phase":"raising-pr","awaiting":""}'
@@ -735,15 +992,17 @@ write_and_spin_pr() {
   local reformat="${1:-}" defects=""
   reset_hang_state
   if [ -n "$reformat" ]; then
-    storyloop_pr_reformat_prompt "$WORKDIR" > "$RUN_DIR/prompt.txt"
+    begin_spin "PR:reformat"
+    storyloop_pr_reformat_prompt "$WORKDIR" | write_spin_prompt
     save_patch '{"awaiting":"PR:reformat"}'
     emit_spin "PR:reformat" "PR" "$PR_MODEL" "$(spin_resume_for pr reformat)"
   fi
+  begin_spin "PR:raise"
   if [ "$(storyloop_json_get "$STATE_PATH" qePassed)" = "false" ]; then
-    storyloop_json_get "$STATE_PATH" pendingDefects > "$RUN_DIR/pending-defects.json"
-    defects="$RUN_DIR/pending-defects.json"
+    defects="$(unique_path "$(current_spin_dir)/defects.json")"
+    storyloop_json_get "$STATE_PATH" pendingDefects > "$defects"
   fi
-  storyloop_pr_prompt "$WORKDIR" "$STORY_ID" "$STORY_FILE" "$BASE_SHA" "$BRANCH" "$PR_SKILL" "$defects" "$CONFIG_JSON" > "$RUN_DIR/prompt.txt"
+  storyloop_pr_prompt "$WORKDIR" "$STORY_ID" "$STORY_FILE" "$BASE_SHA" "$BRANCH" "$PR_SKILL" "$defects" "$CONFIG_JSON" | write_spin_prompt
   save_patch '{"awaiting":"PR:raise"}'
   emit_spin "PR:raise" "PR" "$PR_MODEL" "$(spin_resume_for pr)"
 }
@@ -752,7 +1011,8 @@ write_and_spin_ci() {
   local round="$1" reformat="${2:-}"
   reset_hang_state
   if [ -n "$reformat" ]; then
-    storyloop_ci_reformat_prompt "$WORKDIR" > "$RUN_DIR/prompt.txt"
+    begin_spin "CI:round-$round:reformat"
+    storyloop_ci_reformat_prompt "$WORKDIR" | write_spin_prompt
     save_patch "$(python3 - "$round" <<'PY'
 import json, sys
 print(json.dumps({"awaiting": "CI:round-%s:reformat" % sys.argv[1]}))
@@ -760,6 +1020,7 @@ PY
 )"
     emit_spin "CI:round-$round:reformat" "CI" "$CI_MODEL" "$(spin_resume_for ci reformat)"
   fi
+  begin_spin "CI:round-$round"
   local tracked=""
   if [ "$(crew_field ci writes)" = "false" ]; then
     tracked="$(storyloop_fingerprint "$WORKDIR" | awk '{print $1}')"
@@ -769,7 +1030,7 @@ import json, sys
 print(json.dumps({"ciTracked": sys.argv[1], "ciRound": int(sys.argv[2]), "awaiting": "CI:round-%s" % sys.argv[2]}))
 PY
 )"
-  storyloop_ci_prompt "$WORKDIR" "$STORY_ID" "$STORY_FILE" "$PR_URL" "$BRANCH" "$MERGE_TIMEOUT" "$CONFIG_JSON" "$round" "$PR_SKILL" > "$RUN_DIR/prompt.txt"
+  storyloop_ci_prompt "$WORKDIR" "$STORY_ID" "$STORY_FILE" "$PR_URL" "$BRANCH" "$MERGE_TIMEOUT" "$CONFIG_JSON" "$round" "$PR_SKILL" | write_spin_prompt
   emit_spin "CI:round-$round" "CI" "$CI_MODEL" "$(spin_resume_for ci)"
 }
 
@@ -906,18 +1167,20 @@ write_and_spin_learn() {
     prepare_learn_worktree
   fi
   if [ -n "$reformat" ]; then
-    storyloop_learn_reformat_prompt "$LEARN_WORKDIR" > "$RUN_DIR/prompt.txt"
+    begin_spin "LEARN:propose:reformat"
+    storyloop_learn_reformat_prompt "$LEARN_WORKDIR" | write_spin_prompt
     save_patch '{"awaiting":"LEARN:propose:reformat"}'
     emit_spin "LEARN:propose:reformat" "LEARN" "$LEARN_MODEL" "$(spin_resume_for learn reformat)"
   fi
+  begin_spin "LEARN:propose"
   assert_learn_clean
-  storyloop_learn_prompt "$LEARN_WORKDIR" "$STORY_ID" "$RUN_DIR" "$CONFIG_JSON" > "$RUN_DIR/prompt.txt"
+  storyloop_learn_prompt "$LEARN_WORKDIR" "$STORY_ID" "$RUN_DIR" "$CONFIG_JSON" | write_spin_prompt
   save_patch '{"awaiting":"LEARN:propose"}'
   emit_spin "LEARN:propose" "LEARN" "$LEARN_MODEL" "$(spin_resume_for learn)"
 }
 
 publish_accepted_lessons() {
-  python3 "$SCRIPT_DIR/crew.py" append-lessons "$LEARN_WORKDIR" "$RUN_DIR/lesson-proposal.json" > "$RUN_DIR/lesson-append.json"
+  python3 "$SCRIPT_DIR/crew.py" append-lessons "$LEARN_WORKDIR" "$(latest_named_file learn report.json "$RUN_DIR/lesson-proposal.json" propose)" > "$(unique_path "$RUN_DIR/lesson-append.json")"
   assert_learn_crew_only "$LEARN_BASE_SHA"
   if storyloop_commit_crew "$LEARN_WORKDIR" "$STORY_ID: crew lessons"; then
     storyloop_log "[Git] committed lessons on $LEARN_BRANCH"
@@ -934,21 +1197,24 @@ write_and_spin_learn_pr() {
     emit_stop "$EXIT_FAILED" "lesson worktree is missing; --resume to recreate it"
   fi
   if [ -n "$reformat" ]; then
-    storyloop_learn_pr_reformat_prompt "$LEARN_WORKDIR" > "$RUN_DIR/prompt.txt"
+    begin_spin "LEARN:raise-pr:reformat"
+    storyloop_learn_pr_reformat_prompt "$LEARN_WORKDIR" | write_spin_prompt
     save_patch '{"awaiting":"LEARN:raise-pr:reformat"}'
     emit_spin "LEARN:raise-pr:reformat" "LEARN" "$LEARN_MODEL" "$(spin_resume_for learn reformat)"
   fi
+  begin_spin "LEARN:raise-pr"
   check_lesson_pr_conflict
-  storyloop_learn_pr_prompt "$LEARN_WORKDIR" "$STORY_ID" "$LEARN_BRANCH" "$LEARN_BASE" "$RUN_DIR/lesson-proposal.json" "$PR_SKILL" "$CONFIG_JSON" > "$RUN_DIR/prompt.txt"
+  storyloop_learn_pr_prompt "$LEARN_WORKDIR" "$STORY_ID" "$LEARN_BRANCH" "$LEARN_BASE" "$(latest_named_file learn report.json "$RUN_DIR/lesson-proposal.json" propose)" "$PR_SKILL" "$CONFIG_JSON" | write_spin_prompt
   save_patch '{"awaiting":"LEARN:raise-pr"}'
   emit_spin "LEARN:raise-pr" "LEARN" "$LEARN_MODEL" "$(spin_resume_for learn)"
 }
 
 latest_qe_report() {
-  local n="$ROUND"
+  local n="$ROUND" path
   while [ "$n" -ge 1 ]; do
-    if [ -f "$RUN_DIR/qe-round-$n.json" ]; then
-      printf '%s' "$RUN_DIR/qe-round-$n.json"
+    path="$(qe_artifact_for_round "$n" report.json "$RUN_DIR/qe-round-$n.json")"
+    if [ -n "$path" ]; then
+      printf '%s' "$path"
       return
     fi
     n=$((n - 1))
@@ -982,14 +1248,16 @@ write_and_spin_closeout() {
     emit_stop "$EXIT_STARTUP" "story-closeout skill is not installed next to this skill. Install it, then --resume --confirm-merge."
   fi
   if [ -n "$reformat" ]; then
-    storyloop_closeout_reformat_prompt "$ASSET_ROOT" > "$RUN_DIR/prompt.txt"
+    begin_spin "CLOSEOUT:reformat"
+    storyloop_closeout_reformat_prompt "$ASSET_ROOT" | write_spin_prompt
     save_patch '{"awaiting":"CLOSEOUT:reformat"}'
     emit_spin "CLOSEOUT:reformat" "CLOSEOUT" "$CLOSEOUT_MODEL" "$(spin_resume_for closeout reformat)"
   fi
+  begin_spin "CLOSEOUT:run"
   local verified qe_report
   verified="$(storyloop_json_get "$STATE_PATH" verifiedSha)"
   qe_report="$(latest_qe_report)"
-  storyloop_closeout_prompt "$ASSET_ROOT" "$STORY_ID" "$STORY_FILE" "$CONFIG_JSON" "$PR_URL" "$verified" "$WORKDIR" "$BRANCH" "$CLOSEOUT_SKILL" "$PR_SKILL" "$MERGE_METHOD" "$MERGE_TIMEOUT" "$ALLOW_NO_CHECKS" "$RUN_DIR" "$qe_report" > "$RUN_DIR/prompt.txt"
+  storyloop_closeout_prompt "$ASSET_ROOT" "$STORY_ID" "$STORY_FILE" "$CONFIG_JSON" "$PR_URL" "$verified" "$WORKDIR" "$BRANCH" "$CLOSEOUT_SKILL" "$PR_SKILL" "$MERGE_METHOD" "$MERGE_TIMEOUT" "$ALLOW_NO_CHECKS" "$RUN_DIR" "$qe_report" | write_spin_prompt
   save_patch '{"awaiting":"CLOSEOUT:run"}'
   emit_spin "CLOSEOUT:run" "CLOSEOUT" "$CLOSEOUT_MODEL" "$(spin_resume_for closeout)"
 }
@@ -1124,9 +1392,11 @@ CLOSEOUT_MODEL="$(storyloop_json_get "$STATE_PATH" closeoutModel)"
 storyloop_log "[runner] $STORY_ID workdir=$WORKDIR base=${BASE_SHA:0:7} phase=$PHASE"
 
 process_reply() {
-  local label="$AWAITING"
+  local label="$AWAITING" raw report pending
   [ -n "$label" ] || emit_stop "$EXIT_STARTUP" "got --agent-reply but nothing is awaiting"
   [ -n "$AGENT_ID" ] || emit_stop "$EXIT_STARTUP" "--agent-id is required with --agent-reply"
+  ensure_spin_dir
+  raw="$(save_spin_reply)"
   save_patch "$(python3 - "$AGENT_ID" <<'PY'
 import json, sys
 print(json.dumps({"lastAgentId": sys.argv[1]}))
@@ -1150,11 +1420,9 @@ PY
       esac
       ;;
     QE:round-*:reformat|QE:round-*)
-      local round raw parsed
+      local round
       round="${label#QE:round-}"
       round="${round%:reformat}"
-      raw="$RUN_DIR/qe-round-$round.raw.txt"
-      cp "$AGENT_REPLY" "$raw"
       set +e
       storyloop_py parse_qe "$raw" > "$TMP/qe-parsed.json"
       local parse_code=$?
@@ -1171,18 +1439,22 @@ PY
             ;;
         esac
       fi
-      python3 -c 'import json,sys; json.dump(json.load(open(sys.argv[1]))["report"], open(sys.argv[2],"w"), indent=2)' "$TMP/qe-parsed.json" "$RUN_DIR/qe-round-$round.json"
+      report="$(write_spin_report "$TMP/qe-parsed.json")"
       local after
       after="$(storyloop_fingerprint "$WORKDIR" | awk '{print $1}')"
       if [ "$(crew_field qe writes)" = "false" ] && [ -n "$QE_TRACKED" ] && [ "$after" != "$QE_TRACKED" ]; then
         emit_stop "$EXIT_FAILED" "QE round $round changed tracked files. Its verdict cannot be trusted. Inspect with git diff, undo, and re-run with --resume."
       fi
       local verdict criteria blocking static_file
-      static_file="$RUN_DIR/static-round-$round.json"
-      [ -f "$static_file" ] || { echo '[]' > "$static_file"; }
-      verdict="$(storyloop_json_get "$RUN_DIR/qe-round-$round.json" verdict)"
-      criteria="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["criteria"]))' "$RUN_DIR/qe-round-$round.json")"
-      python3 - "$RUN_DIR/qe-round-$round.json" "$static_file" "$RUN_DIR/pending-defects.json" <<'PY'
+      static_file="$(qe_artifact_for_round "$round" static.json "$RUN_DIR/static-round-$round.json")"
+      if [ -z "$static_file" ] || [ ! -f "$static_file" ]; then
+        static_file="$(unique_path "$(current_spin_dir)/static.json")"
+        echo '[]' > "$static_file"
+      fi
+      verdict="$(storyloop_json_get "$report" verdict)"
+      criteria="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["criteria"]))' "$report")"
+      pending="$(unique_path "$(current_spin_dir)/pending-defects.json")"
+      python3 - "$report" "$static_file" "$pending" <<'PY'
 import json, sys
 report = json.load(open(sys.argv[1]))
 static = json.load(open(sys.argv[2]))
@@ -1192,11 +1464,11 @@ for u in report.get("criteria") or []:
     if u.get("status") == "unverifiable":
         print("  unverifiable: %s (%s)" % (u.get("criterion"), u.get("evidence")), file=sys.stderr)
 PY
-      blocking="$(python3 -c 'import json,sys; print(sum(1 for d in json.load(open(sys.argv[1])) if d.get("severity")!="minor"))' "$RUN_DIR/pending-defects.json")"
+      blocking="$(python3 -c 'import json,sys; print(sum(1 for d in json.load(open(sys.argv[1])) if d.get("severity")!="minor"))' "$pending")"
       storyloop_log "[QE:round-$round] verdict=$verdict criteria=$criteria blocking=$blocking"
       if [ "$verdict" = "BLOCKED_ON_GATE" ]; then
         local gate
-        gate="$(storyloop_json_get "$RUN_DIR/qe-round-$round.json" gateId)"
+        gate="$(storyloop_json_get "$report" gateId)"
         save_patch "$(python3 - "$round" <<'PY'
 import json, sys
 print(json.dumps({"round": int(sys.argv[1]), "awaiting": ""}))
@@ -1206,8 +1478,7 @@ PY
       fi
       local effective static_n
       effective="$(storyloop_json_get "$TMP/qe-parsed.json" effectivePass)"
-      static_n="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))))' "$RUN_DIR/static-round-$round.json" 2>/dev/null || echo 0)"
-      [ -f "$RUN_DIR/static-round-$round.json" ] || static_n=0
+      static_n="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))))' "$static_file" 2>/dev/null || echo 0)"
       if [ "$effective" = "true" ] && [ "$static_n" = "0" ]; then
         python3 - "$STATE_PATH" "$round" <<'PY'
 import json, sys
@@ -1222,7 +1493,7 @@ PY
         load_state_vars
         commit_story_work "$STORY_ID: implemented and verified (QE round $ROUND)"
       else
-        python3 - "$STATE_PATH" "$round" "$RUN_DIR/pending-defects.json" <<'PY'
+        python3 - "$STATE_PATH" "$round" "$pending" <<'PY'
 import json, sys
 st = json.load(open(sys.argv[1]))
 st["round"] = int(sys.argv[2])
@@ -1239,17 +1510,15 @@ for x in d:
         continue
     loc=(x.get("file") or "") + ((":"+str(x["line"])) if x.get("line") else "")
     print("  %s [%s] %s %s" % (x.get("id"), x.get("severity"), loc, x.get("observed","")), file=sys.stderr)
-' "$RUN_DIR/pending-defects.json"
+' "$pending"
         if [ "$ROUND" -ge "$MAX_ROUNDS" ]; then
           enter_exhausted_publish
         fi
       fi
       ;;
     PR:raise|PR:reformat)
-      local raw="$RUN_DIR/pr.raw.txt"
-      cp "$AGENT_REPLY" "$raw"
       set +e
-      storyloop_py parse_pr "$raw" > "$RUN_DIR/pr.json"
+      storyloop_py parse_pr "$raw" > "$TMP/pr-parsed.json"
       local parse_code=$?
       set -e
       if [ "$parse_code" != 0 ]; then
@@ -1264,14 +1533,15 @@ for x in d:
             ;;
         esac
       fi
+      report="$(write_spin_plain_report "$TMP/pr-parsed.json")"
       local status url
-      status="$(storyloop_json_get "$RUN_DIR/pr.json" status)"
-      url="$(storyloop_json_get "$RUN_DIR/pr.json" url)"
+      status="$(storyloop_json_get "$report" status)"
+      url="$(storyloop_json_get "$report" url)"
       storyloop_log "[PR] status=$status${url:+ url=$url}"
       if [ "$status" = "failed" ]; then
         local err
-        err="$(storyloop_json_get "$RUN_DIR/pr.json" error)"
-        emit_stop "$EXIT_FAILED" "opening the pull request failed: ${err:-see pr.json}"
+        err="$(storyloop_json_get "$report" error)"
+        emit_stop "$EXIT_FAILED" "opening the pull request failed: ${err:-see $report}"
       fi
       local next="checking-ci" verified=""
       if [ "$(storyloop_json_get "$STATE_PATH" afterCiFix)" = "true" ] &&
@@ -1288,11 +1558,9 @@ PY
 )"
       ;;
     CI:round-*:reformat|CI:round-*)
-      local round raw
+      local round
       round="${label#CI:round-}"
       round="${round%:reformat}"
-      raw="$RUN_DIR/ci-round-$round.raw.txt"
-      cp "$AGENT_REPLY" "$raw"
       set +e
       storyloop_py parse_ci "$raw" > "$TMP/ci-parsed.json"
       local parse_code=$?
@@ -1309,14 +1577,14 @@ PY
             ;;
         esac
       fi
-      python3 -c 'import json,sys; json.dump(json.load(open(sys.argv[1]))["report"], open(sys.argv[2],"w"), indent=2)' "$TMP/ci-parsed.json" "$RUN_DIR/ci-round-$round.json"
+      report="$(write_spin_report "$TMP/ci-parsed.json")"
       local after
       after="$(storyloop_fingerprint "$WORKDIR" | awk '{print $1}')"
       if [ "$(crew_field ci writes)" = "false" ] && [ -n "$CI_TRACKED" ] && [ "$after" != "$CI_TRACKED" ]; then
         emit_stop "$EXIT_FAILED" "CI round $round changed tracked files. Its verdict cannot be trusted. Inspect with git diff, undo, and re-run with --resume."
       fi
       local verdict
-      verdict="$(storyloop_json_get "$RUN_DIR/ci-round-$round.json" verdict)"
+      verdict="$(storyloop_json_get "$report" verdict)"
       storyloop_log "[CI:round-$round] verdict=$verdict"
       if [ "$verdict" = "PASS" ]; then
         local next="done"
@@ -1332,7 +1600,8 @@ print(json.dumps({"ciRound": int(sys.argv[1]), "phase": sys.argv[2], "awaiting":
 PY
 )"
       else
-        python3 - "$TMP/ci-parsed.json" "$RUN_DIR/pending-defects.json" <<'PY'
+        pending="$(unique_path "$(current_spin_dir)/pending-defects.json")"
+        python3 - "$TMP/ci-parsed.json" "$pending" <<'PY'
 import json, sys
 parsed = json.load(open(sys.argv[1]))
 json.dump(parsed.get("defects") or [], open(sys.argv[2], "w"), indent=2)
@@ -1342,14 +1611,14 @@ PY
         local next_fix
         next_fix=$((CI_FIX_ROUND + 1))
         if [ "$next_fix" -gt "$MAX_ROUNDS" ]; then
-          save_patch "$(python3 - "$round" "$RUN_DIR/pending-defects.json" <<'PY'
+          save_patch "$(python3 - "$round" "$pending" <<'PY'
 import json, sys
 print(json.dumps({"ciRound": int(sys.argv[1]), "phase": "checking-ci", "awaiting": "", "ciPassed": False, "pendingDefects": json.load(open(sys.argv[2]))}))
 PY
 )"
           emit_stop "$EXIT_MERGE" "CI still failing after $MAX_ROUNDS fix round(s). Pull request: $PR_URL. Fix it, then --resume."
         fi
-        save_patch "$(python3 - "$round" "$next_fix" "$RUN_DIR/pending-defects.json" <<'PY'
+        save_patch "$(python3 - "$round" "$next_fix" "$pending" <<'PY'
 import json, sys
 print(json.dumps({"ciRound": int(sys.argv[1]), "ciFixRound": int(sys.argv[2]), "phase": "fixing-ci", "awaiting": "", "ciPassed": False, "pendingDefects": json.load(open(sys.argv[3]))}))
 PY
@@ -1357,10 +1626,8 @@ PY
       fi
       ;;
     LEARN:propose:reformat|LEARN:propose)
-      local raw="$RUN_DIR/learn.raw.txt"
-      cp "$AGENT_REPLY" "$raw"
       set +e
-      storyloop_py parse_learn "$raw" > "$RUN_DIR/lesson-proposal.json"
+      storyloop_py parse_learn "$raw" > "$TMP/learn-parsed.json"
       local parse_code=$?
       set -e
       if [ "$parse_code" != 0 ]; then
@@ -1375,10 +1642,11 @@ PY
             ;;
         esac
       fi
+      report="$(write_spin_plain_report "$TMP/learn-parsed.json")"
       assert_learn_clean
       local verdict report_story
-      verdict="$(storyloop_json_get "$RUN_DIR/lesson-proposal.json" verdict)"
-      report_story="$(storyloop_json_get "$RUN_DIR/lesson-proposal.json" storyId)"
+      verdict="$(storyloop_json_get "$report" verdict)"
+      report_story="$(storyloop_json_get "$report" storyId)"
       if [ "$report_story" != "$STORY_ID" ]; then
         emit_stop "$EXIT_FAILED" "LEARN report storyId $report_story does not match $STORY_ID"
       fi
@@ -1396,10 +1664,8 @@ PY
       fi
       ;;
     LEARN:raise-pr|LEARN:raise-pr:reformat)
-      local raw="$RUN_DIR/lesson-pr.raw.txt"
-      cp "$AGENT_REPLY" "$raw"
       set +e
-      storyloop_py parse_pr "$raw" > "$RUN_DIR/lesson-pr.json"
+      storyloop_py parse_pr "$raw" > "$TMP/lesson-pr-parsed.json"
       local parse_code=$?
       set -e
       if [ "$parse_code" != 0 ]; then
@@ -1414,15 +1680,16 @@ PY
             ;;
         esac
       fi
+      report="$(write_spin_plain_report "$TMP/lesson-pr-parsed.json")"
       assert_learn_crew_only "$LEARN_BASE_SHA"
       local status url
-      status="$(storyloop_json_get "$RUN_DIR/lesson-pr.json" status)"
-      url="$(storyloop_json_get "$RUN_DIR/lesson-pr.json" url)"
+      status="$(storyloop_json_get "$report" status)"
+      url="$(storyloop_json_get "$report" url)"
       storyloop_log "[LEARN] lesson PR status=$status${url:+ url=$url}"
       if [ "$status" = "failed" ]; then
         local err
-        err="$(storyloop_json_get "$RUN_DIR/lesson-pr.json" error)"
-        emit_stop "$EXIT_FAILED" "opening the lesson pull request failed: ${err:-see lesson-pr.json}"
+        err="$(storyloop_json_get "$report" error)"
+        emit_stop "$EXIT_FAILED" "opening the lesson pull request failed: ${err:-see $report}"
       fi
       save_patch "$(python3 - "$url" <<'PY'
 import json, sys
@@ -1431,10 +1698,8 @@ PY
 )"
       ;;
     CLOSEOUT:run|CLOSEOUT:reformat)
-      local raw="$RUN_DIR/closeout.raw.txt"
-      cp "$AGENT_REPLY" "$raw"
       set +e
-      storyloop_py parse_closeout "$raw" > "$RUN_DIR/closeout.json"
+      storyloop_py parse_closeout "$raw" > "$TMP/closeout-parsed.json"
       local parse_code=$?
       set -e
       if [ "$parse_code" != 0 ]; then
@@ -1449,13 +1714,14 @@ PY
             ;;
         esac
       fi
+      report="$(write_spin_plain_report "$TMP/closeout-parsed.json")"
       local close_status
-      close_status="$(storyloop_json_get "$RUN_DIR/closeout.json" status)"
+      close_status="$(storyloop_json_get "$report" status)"
       storyloop_log "[CLOSEOUT] status=$close_status"
       if [ "$close_status" = "failed" ]; then
         local err
-        err="$(storyloop_json_get "$RUN_DIR/closeout.json" error)"
-        emit_stop "$EXIT_MERGE" "closeout failed: ${err:-see closeout.json}. Pull request: $PR_URL. Fix it, then --resume --confirm-merge."
+        err="$(storyloop_json_get "$report" error)"
+        emit_stop "$EXIT_MERGE" "closeout failed: ${err:-see $report}. Pull request: $PR_URL. Fix it, then --resume --confirm-merge."
       fi
       save_patch '{"merged":true,"closeoutDone":true,"awaiting":""}'
       finish_feature_loop
@@ -1476,8 +1742,8 @@ fi
 
 # Re-emit a spin that was already prepared (interrupt / --resume).
 if [ -n "$AWAITING" ] && [ -z "$AGENT_REPLY" ] && [ -z "$AGENT_HUNG" ]; then
-  if [ ! -f "$RUN_DIR/prompt.txt" ]; then
-    emit_stop "$EXIT_FAILED" "awaiting $AWAITING but prompt.txt is missing; delete $RUN_DIR and start over"
+  if [ ! -f "$(current_prompt_file)" ]; then
+    emit_stop "$EXIT_FAILED" "awaiting $AWAITING but the spin prompt is missing; delete $RUN_DIR and start over"
   fi
   case "$AWAITING" in
     SWE:*) emit_spin "$AWAITING" "SWE" "$SWE_MODEL" "$(spin_resume_for swe)" ;;

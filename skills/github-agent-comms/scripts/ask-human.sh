@@ -111,10 +111,15 @@ gh_err() {
   comms_gh "$SCRIPT_DIR" "$@" 2>"$TMP/gh-err"
 }
 
-AGENT_LOGIN="$(gh_err api user --jq .login)" || {
-  comms_redact < "$TMP/gh-err" >&2
-  comms_die "GitHub rejected GH_TOKEN or gh cannot read the current user"
-}
+if [ "${COMMS_AUTH_MODE:-}" = "app" ]; then
+  AGENT_LOGIN="${COMMS_APP_LOGIN:-}"
+  [ -n "$AGENT_LOGIN" ] || comms_die "GitHub App login could not be resolved"
+else
+  AGENT_LOGIN="$(gh_err api user --jq .login)" || {
+    comms_redact < "$TMP/gh-err" >&2
+    comms_die "GitHub rejected GH_TOKEN or gh cannot read the current user"
+  }
+fi
 
 ORIGIN_REPO="$(comms_origin_name_with_owner)" || comms_die "cannot read the GitHub repository from origin"
 REPO="$(gh_err repo view "$ORIGIN_REPO" --json nameWithOwner --jq .nameWithOwner)" || {
@@ -124,7 +129,12 @@ REPO="$(gh_err repo view "$ORIGIN_REPO" --json nameWithOwner --jq .nameWithOwner
 export GH_REPO="$REPO"
 
 if [ -z "$MENTION" ]; then
-  MENTION="$AGENT_LOGIN"
+  if [ "${COMMS_AUTH_MODE:-}" = "app" ]; then
+    MENTION="$(python3 "$SCRIPT_DIR/comms_config.py" get GITHUB_NOTIFY_LOGIN)" || true
+    [ -n "$MENTION" ] || comms_die "GITHUB_NOTIFY_LOGIN is not set. Fill the skill .env placeholder with your GitHub login."
+  else
+    MENTION="$AGENT_LOGIN"
+  fi
 fi
 
 KIND=""
@@ -248,9 +258,12 @@ import json, sys
  options_path, body_path, ask_path) = sys.argv[1:14]
 extra = sys.argv[14:]
 authors = []
-for login in [mention, agent, *extra]:
+notify = mention
+for login in [mention, notify, *extra]:
     if login and login not in authors:
         authors.append(login)
+if agent and agent not in authors and not str(agent).endswith("[bot]"):
+    authors.append(agent)
 payload = {
     "ok": True,
     "dryRun": True,
@@ -299,9 +312,11 @@ import json, sys
 extra = sys.argv[14:]
 comment = json.loads(comment_json)
 authors = []
-for login in [mention, agent, *extra]:
+for login in [mention, *extra]:
     if login and login not in authors:
         authors.append(login)
+if agent and agent not in authors and not str(agent).endswith("[bot]"):
+    authors.append(agent)
 payload = {
     "ok": True,
     "dryRun": False,

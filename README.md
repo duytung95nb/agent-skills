@@ -240,7 +240,7 @@ Ask a human for a blocking decision on a GitHub pull request or issue, then watc
 - Parses only a decision token and a capped answer; comment text is treated as untrusted
 - Accepts replies only from the mentioned login, the token user, and any `--from` logins
 
-**Requires:** `git`, `gh`, `python3`, and a GitHub token in `GH_TOKEN` (environment or `.env`). No `gh auth login`.
+**Requires:** `git`, `gh`, `python3`, and `openssl`. For iPhone mention notifications, fill the GitHub App placeholders in the skill `.env` and `github-app.private-key.pem`. `GH_TOKEN` is a fallback when those placeholders are still unset. No `gh auth login`.
 
 ### vercel-deploy-claimable
 

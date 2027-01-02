@@ -125,6 +125,10 @@ merged_full = resolve_sha(merged_sha)
 protected = {default_branch(), "main", "master"}
 protected.discard("")
 
+if branch and (branch in protected or branch.startswith("crew/lessons-")):
+    warn(f"branch {branch} kept: refusing to delete a protected branch")
+    emit(0)
+
 if workdir_path == repo_path:
     warn("in-place checkout kept")
 else:
@@ -150,10 +154,6 @@ else:
 if not branch:
     result["branchDeleted"] = True
     result["remoteBranchDeleted"] = True
-    emit(0)
-
-if branch in protected or branch.startswith("crew/lessons-"):
-    warn(f"branch {branch} kept: refusing to delete a protected branch")
     emit(0)
 
 keep_branches = False

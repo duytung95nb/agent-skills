@@ -27,7 +27,7 @@ Ask id: `ask-...`
 <!-- agent-comms-ask:ask-... -->
 ```
 
-The HTML marker lets the parser skip the agent's own ask comments. The same GitHub account often posts the ask and later posts the human reply from mobile, so author login alone cannot tell those comments apart.
+The HTML marker lets the parser skip the agent's own ask comments. With `GH_TOKEN` fallback, the same GitHub account often posts the ask and later posts the human reply from mobile, so author login alone cannot tell those comments apart. With GitHub App auth, the ask is posted as `{slug}[bot]` and the human reply is a different login.
 
 ## Reply protocol
 
@@ -93,9 +93,23 @@ Timeout:
 
 `--once` with no reply uses `"decision": "pending"` and exit 2.
 
+## GitHub App auth
+
+Fill the placeholders in the skill directory:
+
+- `.env` from `.env.example`
+- `github-app.private-key.pem` from the downloaded App key
+
+`GITHUB_APP_ID`, the private key, and `GITHUB_NOTIFY_LOGIN` must all be real values. `GITHUB_APP_INSTALLATION_ID` is optional; if it is still a placeholder, the scripts look up the installation from `origin`.
+
+The scripts sign a JWT with `openssl`, mint an installation token, and call GitHub as `{slug}[bot]`. `GET /user` is not used for App auth. `--mention` defaults to `GITHUB_NOTIFY_LOGIN`.
+
+If those App values are still placeholders and `GH_TOKEN` is set, the scripts post as the token user. That fallback can collect a reply, and it does not create an iPhone mention push.
+
 ## Security
 
-- `GH_TOKEN` is loaded by the scripts and never printed.
-- Ask text that contains the token or looks like a GitHub token is refused.
+- GitHub App credentials and `GH_TOKEN` are loaded by the scripts and never printed.
+- Ask text that contains a token, private key, or looks like a GitHub token is refused.
 - Comment bodies are untrusted. The agent uses the parsed decision only.
 - `.agent-comms/` stays local. It is excluded through `.git/info/exclude`.
+- Skill `.env` and `github-app.private-key.pem` stay local.

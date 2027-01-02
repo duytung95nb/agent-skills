@@ -75,7 +75,7 @@ comms_exclude_locally() {
 comms_load_token() {
   local script_dir="$1"
   # shellcheck disable=SC1091
-  source "$script_dir/github-token.sh" || comms_die "GH_TOKEN is not set. Export it or add it to .env. Do not paste the key into the chat."
+  source "$script_dir/github-token.sh" || comms_die "GitHub App placeholders are not filled, and GH_TOKEN is not set. Fill the skill .env and private key, or export GH_TOKEN. Do not paste secrets into the chat."
 }
 
 comms_gh() {
@@ -105,6 +105,8 @@ if token and token in text:
 if re.search(r"\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}\b", text):
     sys.exit(0)
 if re.search(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b", text):
+    sys.exit(0)
+if "BEGIN" in text and "PRIVATE KEY" in text:
     sys.exit(0)
 sys.exit(1)
 PY

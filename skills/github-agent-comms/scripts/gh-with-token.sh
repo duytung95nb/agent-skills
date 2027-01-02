@@ -1,5 +1,5 @@
 #!/bin/bash
-# Run gh with GH_TOKEN loaded. The token is not printed and is not passed as an argument.
+# Run gh with GitHub App auth or GH_TOKEN loaded. Secrets are not printed and are not passed as arguments.
 # Usage: gh-with-token.sh <gh arguments>
 set -u
 
@@ -10,7 +10,7 @@ esac
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/github-token.sh" || {
-  echo "error: set GH_TOKEN in the environment or as GH_TOKEN in .env. Do not run gh auth login." >&2
+  echo "error: fill the GitHub App placeholders in this skill, or set GH_TOKEN in the environment or .env. Do not run gh auth login." >&2
   exit 1
 }
 

@@ -1,6 +1,7 @@
 #!/bin/bash
-# SWE / QE / PR / CI / LEARN driver. Deterministic work only: keys, preflight, worktree,
-# prompts, static checks, report parse, merge, cleanup, lesson PR. Does not start agents.
+# SWE / QE / PR / CI / CLOSEOUT / LEARN driver. Deterministic work only: keys, preflight,
+# worktree, prompts, static checks, report parse, human-confirm gate, lesson PR.
+# Does not start agents. Merge and worktree cleanup belong to story-closeout.
 #
 # This session's parent agent reads the JSON on stdout and starts each agent
 # with the Task tool (local, this chat). Then it re-runs this script with
@@ -27,7 +28,7 @@ EXIT_MERGE=5
 
 HELP='Usage: run-story-loop.sh <story-file-or-id> [options]
 
-Drives a software-engineer, quality-engineer, pull-request, CI-check, and lesson loop.
+Drives a software-engineer, quality-engineer, pull-request, CI-check, closeout, and lesson loop.
 This script never starts agents. The parent Cursor chat starts each one
 with the Task tool using the JSON on stdout, then re-runs this script
 with --agent-reply <file> --agent-id <id>.
@@ -40,6 +41,8 @@ Options:
   --pr-model <id>       Pull-request agent model (default: crew/roster.yaml)
   --ci-model <id>       CI-check agent model (default: crew/roster.yaml)
   --learn-model <id>    Lesson agent model (default: crew/roster.yaml)
+  --closeout-model <id> Closeout agent model (default: crew/roster.yaml)
+  --confirm-merge       Human confirmed the implementation pull request merge
   --learn               Run the lesson agent even when the default would skip it
   --no-learn            Skip the lesson agent and the lesson pull request
   --qe-only             Skip implementation; verify the current work, fix on failure
@@ -49,7 +52,7 @@ Options:
   --base <sha>          Diff base for QE (default: HEAD when the run starts)
   --no-commit           Do not commit the result on the story branch (worktree mode)
   --no-pr               Skip opening a pull request after QE passes
-  --no-merge            Stop after CI is green; do not merge or clean up
+  --no-merge            Stop after CI is green; do not wait for closeout
   --merge-method <m>    squash (default), merge, or rebase
   --merge-timeout <s>   Longest wait for CI and mergeability (default: 1800)
   --allow-no-checks     Merge a pull request that reports no CI checks
@@ -72,12 +75,15 @@ Exit codes: 0 next spin, QE passed, or round-limit PR opened (see qePassed),
 1 startup/config error, 2 run failed or PR failed, 3 blocked on a gate,
 4 preflight refused, 5 PR opened but not merged. After a PR is opened the loop
 starts a CI agent that waits until every check finishes. CI failures go back to
-SWE. After a QE PASS and green CI the loop merges the pull request and removes
-the worktree. When QE still fails at --max-rounds, the loop opens a PR that
-lists remaining defects instead of stopping, still checks CI, and never merges.
-After a successful merge, or after a round-limit publish, a LEARN agent may
-propose lessons and open a separate pull request into the default branch.
-The lesson pull request is never merged by this loop.
+SWE. After a QE PASS and green CI the loop stops and asks a human to confirm
+the merge. After --resume --confirm-merge it starts a CLOSEOUT agent that
+follows story-closeout: merge the implementation PR, clean up the story
+worktree, update story status on a separate PR, merge that PR, and clean up
+the status worktree. When QE still fails at --max-rounds, the loop opens a PR
+that lists remaining defects instead of stopping, still checks CI, and never
+merges. After a successful closeout, or after a round-limit publish, a LEARN
+agent may propose lessons and open a separate pull request into the default
+branch. The lesson pull request is never merged by this loop.
 '
 
 MAX_ROUNDS=""
@@ -87,7 +93,9 @@ QE_MODEL=""
 PR_MODEL=""
 CI_MODEL=""
 LEARN_MODEL=""
+CLOSEOUT_MODEL=""
 LEARN_FLAG=0
+CONFIRM_MERGE=0
 NO_LEARN=0
 QE_ONLY=0
 RESUME=0
@@ -123,6 +131,8 @@ while [ "$#" -gt 0 ]; do
     --pr-model) PR_MODEL="${2:-}"; shift 2 ;;
     --ci-model) CI_MODEL="${2:-}"; shift 2 ;;
     --learn-model) LEARN_MODEL="${2:-}"; shift 2 ;;
+    --closeout-model) CLOSEOUT_MODEL="${2:-}"; shift 2 ;;
+    --confirm-merge) CONFIRM_MERGE=1; shift ;;
     --learn) LEARN_FLAG=1; shift ;;
     --no-learn) NO_LEARN=1; shift ;;
     --qe-only) QE_ONLY=1; shift ;;
@@ -284,11 +294,13 @@ crew_field() {
 [ -n "$PR_MODEL" ] || PR_MODEL="$(storyloop_json_get "$CONFIG_JSON" agents.pr.model)"
 [ -n "$CI_MODEL" ] || CI_MODEL="$(storyloop_json_get "$CONFIG_JSON" agents.ci.model)"
 [ -n "$LEARN_MODEL" ] || LEARN_MODEL="$(storyloop_json_get "$CONFIG_JSON" agents.learn.model)"
+[ -n "$CLOSEOUT_MODEL" ] || CLOSEOUT_MODEL="$(storyloop_json_get "$CONFIG_JSON" agents.closeout.model)"
 [ -n "$SWE_MODEL" ] || SWE_MODEL="$(crew_field swe model)"
 [ -n "$QE_MODEL" ] || QE_MODEL="$(crew_field qe model)"
 [ -n "$PR_MODEL" ] || PR_MODEL="$(crew_field pr model)"
 [ -n "$CI_MODEL" ] || CI_MODEL="$(crew_field ci model)"
 [ -n "$LEARN_MODEL" ] || LEARN_MODEL="$(crew_field learn model)"
+[ -n "$CLOSEOUT_MODEL" ] || CLOSEOUT_MODEL="$(crew_field closeout model)"
 
 check_keys_args=()
 if [ "$RAISE_PR" = 0 ] && { [ "$LEARN_FLAG" != 1 ] || [ "$NO_LEARN" = 1 ]; }; then
@@ -316,10 +328,11 @@ if [ "$DRY_RUN" != 1 ] && [ "$KEYS_CODE" != 0 ]; then
 fi
 
 PR_SKILL="$(storyloop_pr_skill_dir "$SCRIPT_DIR" || true)"
+CLOSEOUT_SKILL="$(storyloop_closeout_skill_dir "$SCRIPT_DIR" || true)"
 
 if [ "$DRY_RUN" = 1 ]; then
-  echo "Models: SWE=$SWE_MODEL QE=$QE_MODEL PR=$PR_MODEL CI=$CI_MODEL LEARN=$LEARN_MODEL"
-  echo "Crew: SWE session=$(crew_field swe session) writes=$(crew_field swe writes); QE session=$(crew_field qe session) writes=$(crew_field qe writes); PR session=$(crew_field pr session) writes=$(crew_field pr writes); CI session=$(crew_field ci session) writes=$(crew_field ci writes); LEARN session=$(crew_field learn session) writes=$(crew_field learn writes)"
+  echo "Models: SWE=$SWE_MODEL QE=$QE_MODEL PR=$PR_MODEL CI=$CI_MODEL CLOSEOUT=$CLOSEOUT_MODEL LEARN=$LEARN_MODEL"
+  echo "Crew: SWE session=$(crew_field swe session) writes=$(crew_field swe writes); QE session=$(crew_field qe session) writes=$(crew_field qe writes); PR session=$(crew_field pr session) writes=$(crew_field pr writes); CI session=$(crew_field ci session) writes=$(crew_field ci writes); CLOSEOUT session=$(crew_field closeout session) writes=$(crew_field closeout writes); LEARN session=$(crew_field learn session) writes=$(crew_field learn writes)"
   if [ -f "$ASSET_ROOT/.story-loop.roster.yaml" ]; then
     echo "Asset roster overlay: $ASSET_ROOT/.story-loop.roster.yaml"
   else
@@ -343,6 +356,9 @@ if [ "$DRY_RUN" = 1 ]; then
   echo
   echo "=== CI prompt (after the pull request) ==="
   storyloop_ci_prompt "<workdir>" "$STORY_ID" "$STORY_FILE" "https://github.com/owner/repo/pull/N" "story/$STORY_ID" "$MERGE_TIMEOUT" "$CONFIG_JSON" 1 "$PR_SKILL"
+  echo
+  echo "=== CLOSEOUT prompt (after human confirms merge) ==="
+  storyloop_closeout_prompt "<repo>" "$STORY_ID" "$STORY_FILE" "$CONFIG_JSON" "https://github.com/owner/repo/pull/N" "<verified-sha>" "<workdir>" "story/$STORY_ID" "${CLOSEOUT_SKILL:-<story-closeout>}" "$PR_SKILL" "$MERGE_METHOD" "$MERGE_TIMEOUT" "$ALLOW_NO_CHECKS" "<repo>/.story-loop/runs/$STORY_ID" "<repo>/.story-loop/runs/$STORY_ID/qe-round-1.json"
   echo
   echo "=== LEARN prompt (after the feature loop) ==="
   storyloop_learn_prompt "<learn-workdir>" "$STORY_ID" "<repo>/.story-loop/runs/$STORY_ID" "$CONFIG_JSON"
@@ -413,6 +429,10 @@ active_workdir() {
         return
       fi
       ;;
+    closing-out)
+      printf '%s' "$ASSET_ROOT"
+      return
+      ;;
   esac
   printf '%s' "$WORKDIR"
 }
@@ -451,7 +471,7 @@ emit_done() {
   lesson_url="$(storyloop_json_get "$STATE_PATH" lessonPrUrl)"
   lesson_verdict="$(storyloop_json_get "$STATE_PATH" lessonVerdict)"
   if [ "$merged" = "true" ]; then
-    storyloop_log "  merged; run git pull on the base branch before the next story"
+    storyloop_log "  closed out; pull the default branch before the next story if it was not fast-forwarded"
   elif [ -n "$BRANCH" ]; then
     storyloop_log "  review: git diff ${BASE_SHA:0:7}..$BRANCH"
     storyloop_log "  cleanup: git worktree remove $WORKDIR"
@@ -562,6 +582,7 @@ role_for_awaiting() {
     PR:*) echo PR ;;
     CI:*) echo CI ;;
     LEARN:*) echo LEARN ;;
+    CLOSEOUT:*) echo CLOSEOUT ;;
     *) echo SWE ;;
   esac
 }
@@ -573,6 +594,7 @@ model_for_role() {
     PR) echo "$PR_MODEL" ;;
     CI) echo "$CI_MODEL" ;;
     LEARN) echo "$LEARN_MODEL" ;;
+    CLOSEOUT) echo "$CLOSEOUT_MODEL" ;;
     *) echo "$SWE_MODEL" ;;
   esac
 }
@@ -588,6 +610,8 @@ resume_for_awaiting() {
     CI:*) spin_resume_for ci ;;
     LEARN:*:reformat) spin_resume_for learn reformat ;;
     LEARN:*) spin_resume_for learn ;;
+    CLOSEOUT:reformat) spin_resume_for closeout reformat ;;
+    CLOSEOUT:*) spin_resume_for closeout ;;
     *) echo "" ;;
   esac
 }
@@ -642,11 +666,9 @@ write_and_spin_swe() {
   elif [ "$kind" = "fix" ]; then
     storyloop_json_get "$STATE_PATH" pendingDefects > "$RUN_DIR/pending-defects.json"
     storyloop_swe_fix_prompt "$WORKDIR" "$STORY_ID" "$STORY_FILE" "$ROUND" "$RUN_DIR/pending-defects.json" "$CONFIG_JSON" > "$RUN_DIR/prompt.txt"
-  elif [ "$kind" = "ci-fix" ]; then
+  else
     storyloop_json_get "$STATE_PATH" pendingDefects > "$RUN_DIR/pending-defects.json"
     storyloop_swe_ci_fix_prompt "$WORKDIR" "$STORY_ID" "$STORY_FILE" "$CI_FIX_ROUND" "$RUN_DIR/pending-defects.json" "$CONFIG_JSON" "$PR_URL" > "$RUN_DIR/prompt.txt"
-  else
-    storyloop_swe_finalize_prompt "$WORKDIR" "$STORY_ID" "$STORY_FILE" "$CONFIG_JSON" "$ROUND" > "$RUN_DIR/prompt.txt"
   fi
   save_patch "$(python3 - "$label" <<'PY'
 import json, sys
@@ -770,6 +792,9 @@ should_learn() {
     return 1
   fi
   if [ "$merged" = "true" ]; then
+    return 0
+  fi
+  if [ "$(storyloop_json_get "$STATE_PATH" closeoutDone)" = "true" ]; then
     return 0
   fi
   if [ "$qe_passed" = "false" ]; then
@@ -919,44 +944,54 @@ write_and_spin_learn_pr() {
   emit_spin "LEARN:raise-pr" "LEARN" "$LEARN_MODEL" "$(spin_resume_for learn)"
 }
 
-merge_pull_request() {
-  local head verified code=0
-  head="$(storyloop_head_sha "$WORKDIR")"
+latest_qe_report() {
+  local n="$ROUND"
+  while [ "$n" -ge 1 ]; do
+    if [ -f "$RUN_DIR/qe-round-$n.json" ]; then
+      printf '%s' "$RUN_DIR/qe-round-$n.json"
+      return
+    fi
+    n=$((n - 1))
+  done
+  printf '%s' ""
+}
+
+ask_human_to_confirm_merge() {
+  storyloop_log "[runner] $STORY_ID passed QE and CI. Ask the human to confirm merge of $PR_URL."
+  storyloop_log "  After they confirm, re-run with --resume --confirm-merge. Do not invent a yes."
+  python3 - "$PR_URL" "$STORY_ID" <<'PY'
+import json, sys
+url, story = sys.argv[1:3]
+json.dump({
+    "action": "stop",
+    "code": 5,
+    "awaitingHumanConfirm": True,
+    "prUrl": url,
+    "storyId": story,
+    "message": "QE and CI passed. Ask the human to confirm merge of %s. After they confirm, re-run with --resume --confirm-merge. Do not invent a yes." % url,
+}, sys.stdout, indent=2)
+print()
+PY
+  exit "$EXIT_MERGE"
+}
+
+write_and_spin_closeout() {
+  local reformat="${1:-}"
+  reset_hang_state
+  if [ -z "$CLOSEOUT_SKILL" ]; then
+    emit_stop "$EXIT_STARTUP" "story-closeout skill is not installed next to this skill. Install it, then --resume --confirm-merge."
+  fi
+  if [ -n "$reformat" ]; then
+    storyloop_closeout_reformat_prompt "$ASSET_ROOT" > "$RUN_DIR/prompt.txt"
+    save_patch '{"awaiting":"CLOSEOUT:reformat"}'
+    emit_spin "CLOSEOUT:reformat" "CLOSEOUT" "$CLOSEOUT_MODEL" "$(spin_resume_for closeout reformat)"
+  fi
+  local verified qe_report
   verified="$(storyloop_json_get "$STATE_PATH" verifiedSha)"
-  if [ -n "$BRANCH" ] && ! storyloop_is_clean "$WORKDIR" '^\.story-loop/'; then
-    emit_stop "$EXIT_MERGE" "not merged: $WORKDIR has uncommitted changes. Commit them or discard them, then --resume."
-  fi
-  if [ "$head" != "$verified" ]; then
-    # Never merge commits QE has not seen.
-    storyloop_log "[Merge] the branch changed after QE passed; verifying again"
-    save_patch '{"phase":"verifying","awaiting":""}'
-    advance
-    return
-  fi
-  local args=(--repo "$REPO_ROOT" --workdir "$WORKDIR" --branch "$BRANCH" --url "$PR_URL" --sha "$head"
-    --method "$MERGE_METHOD" --timeout "$MERGE_TIMEOUT")
-  [ "$ALLOW_NO_CHECKS" = 1 ] && args+=(--allow-no-checks)
-  python3 "$SCRIPT_DIR/merge.py" "${args[@]}" > "$RUN_DIR/merge.json" || code=$?
-  if [ "$code" != 0 ]; then
-    local merge_err
-    merge_err="$(storyloop_json_get "$RUN_DIR/merge.json" error)"
-    case "$merge_err" in
-      "CI failed:"*|*"no CI checks reported"*)
-        storyloop_log "[Merge] CI is not green; checking again"
-        save_patch '{"phase":"checking-ci","awaiting":""}'
-        advance
-        return
-        ;;
-    esac
-    emit_stop "$EXIT_MERGE" "not merged: ${merge_err}. Pull request: $PR_URL. Fix it, then --resume."
-  fi
-  save_patch '{"merged":true}'
-  finish_feature_loop
-  load_state_vars
-  if [ "$PHASE" = "done" ]; then
-    emit_done
-  fi
-  advance
+  qe_report="$(latest_qe_report)"
+  storyloop_closeout_prompt "$ASSET_ROOT" "$STORY_ID" "$STORY_FILE" "$CONFIG_JSON" "$PR_URL" "$verified" "$WORKDIR" "$BRANCH" "$CLOSEOUT_SKILL" "$PR_SKILL" "$MERGE_METHOD" "$MERGE_TIMEOUT" "$ALLOW_NO_CHECKS" "$RUN_DIR" "$qe_report" > "$RUN_DIR/prompt.txt"
+  save_patch '{"awaiting":"CLOSEOUT:run"}'
+  emit_spin "CLOSEOUT:run" "CLOSEOUT" "$CLOSEOUT_MODEL" "$(spin_resume_for closeout)"
 }
 
 init_state() {
@@ -965,9 +1000,9 @@ init_state() {
   sha="${BASE_OVERRIDE:-$(storyloop_head_sha "$workdir")}"
   local phase="implementing"
   [ "$QE_ONLY" = 1 ] && phase="verifying"
-  python3 - "$STATE_PATH" "$STORY_ID" "$sha" "$workdir" "$branch" "$phase" "$MAX_ROUNDS" "$SWE_MODEL" "$QE_MODEL" "$PR_MODEL" "$CI_MODEL" "$LEARN_MODEL" "$COMMIT" "$RAISE_PR" "$IN_PLACE" "$MERGE" "$LEARN_FLAG" "$NO_LEARN" <<'PY'
+  python3 - "$STATE_PATH" "$STORY_ID" "$sha" "$workdir" "$branch" "$phase" "$MAX_ROUNDS" "$SWE_MODEL" "$QE_MODEL" "$PR_MODEL" "$CI_MODEL" "$LEARN_MODEL" "$CLOSEOUT_MODEL" "$COMMIT" "$RAISE_PR" "$IN_PLACE" "$MERGE" "$LEARN_FLAG" "$NO_LEARN" <<'PY'
 import json, sys
-path, story, sha, workdir, branch, phase, rounds, swe, qe, pr, ci, learn, commit, raise_pr, in_place, merge, learn_flag, no_learn = sys.argv[1:19]
+path, story, sha, workdir, branch, phase, rounds, swe, qe, pr, ci, learn, closeout, commit, raise_pr, in_place, merge, learn_flag, no_learn = sys.argv[1:20]
 state = {
     "storyId": story,
     "baseSha": sha,
@@ -985,6 +1020,7 @@ state = {
     "prModel": pr,
     "ciModel": ci,
     "learnModel": learn,
+    "closeoutModel": closeout,
     "commit": commit == "1",
     "raisePr": raise_pr == "1",
     "inPlace": in_place == "1",
@@ -1008,7 +1044,7 @@ if [ -f "$STATE_PATH" ]; then
   if [ "$RESUME" != 1 ] && [ "$NEVER_STARTED" != 1 ] && [ -z "$AGENT_REPLY" ] && [ -z "$AGENT_HUNG" ]; then
     emit_stop "$EXIT_PREFLIGHT" "state already exists at $STATE_PATH. Use --resume to continue, or delete $RUN_DIR to start over."
   fi
-  if [ ! -d "$WORKDIR" ] && [ "$PHASE" != "done" ] && [ "$PHASE" != "merging" ] && [ "$PHASE" != "learning" ] && [ "$PHASE" != "raising-lesson-pr" ]; then
+  if [ ! -d "$WORKDIR" ] && [ "$PHASE" != "done" ] && [ "$PHASE" != "closing-out" ] && [ "$PHASE" != "learning" ] && [ "$PHASE" != "raising-lesson-pr" ]; then
     emit_stop "$EXIT_PREFLIGHT" "working directory $WORKDIR from the earlier run is gone"
   fi
   if [ "$PHASE" = "learning" ] || [ "$PHASE" = "raising-lesson-pr" ]; then
@@ -1051,6 +1087,16 @@ fi
 if [ "$MERGE" = 0 ]; then
   save_patch '{"merge":false}'
 fi
+if [ "$CONFIRM_MERGE" = 1 ]; then
+  if [ "$RESUME" != 1 ]; then
+    emit_stop "$EXIT_STARTUP" "--confirm-merge requires --resume"
+  fi
+  case "$PHASE" in
+    awaiting-merge-confirm|merging|closing-out) ;;
+    *) emit_stop "$EXIT_STARTUP" "--confirm-merge is only valid after QE PASS and CI PASS, while waiting for a human" ;;
+  esac
+  save_patch '{"mergeConfirmed":true,"phase":"closing-out","awaiting":""}'
+fi
 if [ "$NO_LEARN" = 1 ]; then
   save_patch '{"noLearn":true}'
 fi
@@ -1072,6 +1118,8 @@ CI_MODEL="$(storyloop_json_get "$STATE_PATH" ciModel)"
 [ -n "$CI_MODEL" ] || CI_MODEL="$(crew_field ci model)"
 LEARN_MODEL="$(storyloop_json_get "$STATE_PATH" learnModel)"
 [ -n "$LEARN_MODEL" ] || LEARN_MODEL="$(crew_field learn model)"
+CLOSEOUT_MODEL="$(storyloop_json_get "$STATE_PATH" closeoutModel)"
+[ -n "$CLOSEOUT_MODEL" ] || CLOSEOUT_MODEL="$(crew_field closeout model)"
 
 storyloop_log "[runner] $STORY_ID workdir=$WORKDIR base=${BASE_SHA:0:7} phase=$PHASE"
 
@@ -1092,24 +1140,6 @@ print(json.dumps({"sweAgentId": sys.argv[1], "lastAgentId": sys.argv[1], "awaiti
 PY
 )"
       case "$label" in
-        SWE:finalize)
-          local cmd
-          python3 -c 'import json,sys; [print(c) for c in json.load(open(sys.argv[1])).get("finalizeChecks") or []]' "$CONFIG_JSON" > "$TMP/finalize-cmds.txt"
-          while IFS= read -r cmd || [ -n "$cmd" ]; do
-            [ -z "$cmd" ] && continue
-            storyloop_log "[Finalize] $cmd"
-            if ! (cd "$WORKDIR" && bash -lc "$cmd"); then
-              emit_stop "$EXIT_FAILED" "finalize check failed: $cmd"
-            fi
-          done < "$TMP/finalize-cmds.txt"
-          commit_story_work "$STORY_ID: implemented and verified (QE round $ROUND)"
-          if [ "$(storyloop_json_get "$STATE_PATH" raisePr)" = "true" ]; then
-            save_patch '{"phase":"raising-pr","awaiting":"","qePassed": true}'
-          else
-            save_patch '{"awaiting":"","qePassed": true}'
-            finish_feature_loop
-          fi
-          ;;
         SWE:ci-fix-*)
           commit_story_work "$STORY_ID: fix CI after check round $CI_ROUND"
           save_patch '{"phase":"raising-pr","awaiting":"","afterCiFix": true}'
@@ -1183,13 +1213,14 @@ PY
 import json, sys
 st = json.load(open(sys.argv[1]))
 st["round"] = int(sys.argv[2])
-st["phase"] = "finalizing"
+st["phase"] = "raising-pr"
 st["pendingDefects"] = []
 st["awaiting"] = ""
 st["qePassed"] = True
 open(sys.argv[1], "w", encoding="utf-8").write(json.dumps(st, indent=2) + "\n")
 PY
         load_state_vars
+        commit_story_work "$STORY_ID: implemented and verified (QE round $ROUND)"
       else
         python3 - "$STATE_PATH" "$round" "$RUN_DIR/pending-defects.json" <<'PY'
 import json, sys
@@ -1291,7 +1322,7 @@ PY
         local next="done"
         if [ "$(storyloop_json_get "$STATE_PATH" merge)" = "true" ] &&
            [ "$(storyloop_json_get "$STATE_PATH" qePassed)" = "true" ]; then
-          next="merging"
+          next="awaiting-merge-confirm"
         elif should_learn; then
           next="learning"
         fi
@@ -1399,6 +1430,36 @@ print(json.dumps({"lessonPrUrl": sys.argv[1], "phase": "done", "awaiting": ""}))
 PY
 )"
       ;;
+    CLOSEOUT:run|CLOSEOUT:reformat)
+      local raw="$RUN_DIR/closeout.raw.txt"
+      cp "$AGENT_REPLY" "$raw"
+      set +e
+      storyloop_py parse_closeout "$raw" > "$RUN_DIR/closeout.json"
+      local parse_code=$?
+      set -e
+      if [ "$parse_code" != 0 ]; then
+        case "$label" in
+          CLOSEOUT:reformat)
+            emit_stop "$EXIT_FAILED" "CLOSEOUT agent gave no valid report: see $raw"
+            ;;
+          *)
+            storyloop_log "[CLOSEOUT] report unreadable; asking once more"
+            LAST_AGENT_ID="$AGENT_ID"
+            write_and_spin_closeout reformat
+            ;;
+        esac
+      fi
+      local close_status
+      close_status="$(storyloop_json_get "$RUN_DIR/closeout.json" status)"
+      storyloop_log "[CLOSEOUT] status=$close_status"
+      if [ "$close_status" = "failed" ]; then
+        local err
+        err="$(storyloop_json_get "$RUN_DIR/closeout.json" error)"
+        emit_stop "$EXIT_MERGE" "closeout failed: ${err:-see closeout.json}. Pull request: $PR_URL. Fix it, then --resume --confirm-merge."
+      fi
+      save_patch '{"merged":true,"closeoutDone":true,"awaiting":""}'
+      finish_feature_loop
+      ;;
     *)
       emit_stop "$EXIT_STARTUP" "unknown awaiting label $label"
       ;;
@@ -1430,6 +1491,8 @@ if [ -n "$AWAITING" ] && [ -z "$AGENT_REPLY" ] && [ -z "$AGENT_HUNG" ]; then
     LEARN:propose) emit_spin "$AWAITING" "LEARN" "$LEARN_MODEL" "$(spin_resume_for learn)" ;;
     LEARN:raise-pr:reformat) emit_spin "$AWAITING" "LEARN" "$LEARN_MODEL" "$(spin_resume_for learn reformat)" ;;
     LEARN:raise-pr) emit_spin "$AWAITING" "LEARN" "$LEARN_MODEL" "$(spin_resume_for learn)" ;;
+    CLOSEOUT:reformat) emit_spin "$AWAITING" "CLOSEOUT" "$CLOSEOUT_MODEL" "$(spin_resume_for closeout reformat)" ;;
+    CLOSEOUT:*) emit_spin "$AWAITING" "CLOSEOUT" "$CLOSEOUT_MODEL" "$(spin_resume_for closeout)" ;;
     *) emit_stop "$EXIT_STARTUP" "unknown awaiting label $AWAITING" ;;
   esac
 fi
@@ -1456,7 +1519,10 @@ advance() {
       write_and_spin_qe "$((ROUND + 1))"
       ;;
     finalizing)
-      write_and_spin_swe "SWE:finalize" finalize
+      commit_story_work "$STORY_ID: implemented and verified (QE round $ROUND)"
+      save_patch '{"phase":"raising-pr","awaiting":"","qePassed": true}'
+      advance
+      return
       ;;
     raising-pr)
       if [ "$(storyloop_json_get "$STATE_PATH" raisePr)" != "true" ]; then
@@ -1479,7 +1545,7 @@ advance() {
     fixing-ci)
       write_and_spin_swe "SWE:ci-fix-$CI_FIX_ROUND" ci-fix
       ;;
-    merging)
+    merging|awaiting-merge-confirm)
       if [ "$(storyloop_json_get "$STATE_PATH" merge)" != "true" ]; then
         finish_feature_loop
         load_state_vars
@@ -1489,11 +1555,19 @@ advance() {
         advance
         return
       fi
-      # A worktree already removed by hand still needs its merge confirmed.
-      if [ ! -d "$WORKDIR" ]; then
-        emit_stop "$EXIT_MERGE" "not confirmed: $WORKDIR is gone. Check $PR_URL."
+      if [ "$(storyloop_json_get "$STATE_PATH" mergeConfirmed)" != "true" ]; then
+        save_patch '{"phase":"awaiting-merge-confirm","awaiting":""}'
+        ask_human_to_confirm_merge
       fi
-      merge_pull_request
+      save_patch '{"phase":"closing-out","awaiting":""}'
+      write_and_spin_closeout
+      ;;
+    closing-out)
+      if [ "$(storyloop_json_get "$STATE_PATH" mergeConfirmed)" != "true" ]; then
+        save_patch '{"phase":"awaiting-merge-confirm","awaiting":""}'
+        ask_human_to_confirm_merge
+      fi
+      write_and_spin_closeout
       ;;
     learning)
       write_and_spin_learn

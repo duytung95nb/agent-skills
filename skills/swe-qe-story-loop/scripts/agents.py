@@ -2,7 +2,7 @@
 """Per-agent settings for the SWE/QE story loop, read from a YAML file.
 
   agents.py merge <config.json> <agents.yaml>   print config with an "agents" key
-  agents.py block <config.json> <swe|qe|pr|ci|learn>  print that agent's prompt block
+  agents.py block <config.json> <swe|qe|pr|ci|learn|closeout>  print that agent's prompt block
 
 The standard library has no YAML parser, so this reads a strict subset:
 nested mappings, lists of strings, plain or quoted strings, "|" and ">"
@@ -13,7 +13,7 @@ import re
 import sys
 from pathlib import Path
 
-ROLES = ("swe", "qe", "pr", "ci", "learn")
+ROLES = ("swe", "qe", "pr", "ci", "learn", "closeout")
 TEXT_FIELDS = ("model", "persona")
 LIST_FIELDS = ("instructions", "context", "skills")
 KEY = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*):(?:\s+(.*))?$")

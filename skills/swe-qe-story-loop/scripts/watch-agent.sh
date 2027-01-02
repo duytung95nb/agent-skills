@@ -6,7 +6,7 @@
 #   watch-agent.sh --workdir <dir> --run-dir <dir> [options]
 #
 # Options:
-#   --role SWE|QE|PR|CI|LEARN
+#   --role SWE|QE|PR|CI|LEARN|CLOSEOUT
 #   --agent-id <id>
 #   --transcript <path>
 #   --terminals-dir <dir>
@@ -397,12 +397,12 @@ long_commands = []
 for proc in processes:
     if proc["elapsedSeconds"] < command_timeout:
         continue
-    if role == "CI" and CI_WAIT_CMD.search(proc["command"]) and proc["elapsedSeconds"] < ci_timeout:
+    if role in ("CI", "CLOSEOUT") and CI_WAIT_CMD.search(proc["command"]) and proc["elapsedSeconds"] < ci_timeout:
         continue
     long_commands.append(proc)
 
 ci_waiting = (
-    role == "CI"
+    role in ("CI", "CLOSEOUT")
     and elapsed < ci_timeout
     and (
         any(CI_WAIT_CMD.search(p["command"]) for p in processes)
@@ -453,7 +453,7 @@ elif not progressed and idle >= max(30, stall_timeout // 2):
 if ci_waiting and decision == "stop" and status != "retry-loop":
     decision = "wait"
     status = "ci-waiting"
-    reason = "CI is still polling pull request checks inside the merge timeout"
+    reason = "CI or CLOSEOUT is still waiting on GitHub inside the merge timeout"
 
 save_state({
     "startedAt": int(state.get("startedAt") or started_at),

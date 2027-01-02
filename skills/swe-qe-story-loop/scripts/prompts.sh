@@ -1,5 +1,5 @@
 #!/bin/bash
-# Prompt builders for SWE, QE, PR, CI, and LEARN. Source after lib.sh.
+# Prompt builders for SWE, QE, PR, CI, LEARN, and CLOSEOUT. Source after lib.sh.
 # Writes a prompt to stdout. Defects JSON is concatenated from a file, never interpolated.
 
 storyloop_bullets() {
@@ -46,7 +46,7 @@ storyloop_skill_dir() {
 }
 
 storyloop_crew_block() {
-  # $1 role (swe, qe, pr, ci, learn). Prints skill cards, then asset extensions from the asset repo root.
+  # $1 role (swe, qe, pr, ci, learn, closeout). Prints skill cards, then asset extensions from the asset repo root.
   local asset="${ASSET_ROOT:-${REPO_ROOT:-}}"
   if [ -n "$asset" ]; then
     python3 "$(dirname "${BASH_SOURCE[0]}")/crew.py" card "$(storyloop_skill_dir)" "$1" "$asset"
@@ -56,7 +56,7 @@ storyloop_crew_block() {
 }
 
 storyloop_agent_block() {
-  # $1 config JSON, $2 role (swe, qe, pr, ci, learn). Prints nothing when the role has no settings.
+  # $1 config JSON, $2 role (swe, qe, pr, ci, learn, closeout). Prints nothing when the role has no settings.
   python3 "$(dirname "${BASH_SOURCE[0]}")/agents.py" block "$1" "$2"
 }
 
@@ -198,22 +198,101 @@ $(storyloop_swe_unit_test_block "$cfg")
 EOF
 }
 
-storyloop_swe_finalize_prompt() {
-  local workdir="$1" story_id="$2" story_file="$3" cfg="$4" round="$5"
+storyloop_closeout_prompt() {
+  local workdir="$1" story_id="$2" story_file="$3" cfg="$4" pr_url="$5" verified_sha="$6"
+  local story_workdir="$7" story_branch="$8" closeout_skill="$9" pr_skill="${10:-}"
+  local merge_method="${11:-squash}" merge_timeout="${12:-1800}" allow_no_checks="${13:-0}"
+  local run_dir="${14:-}" qe_report="${15:-}"
   local instructions
   instructions="$(storyloop_json_get "$cfg" finalizeInstructions)"
   instructions="${instructions//\{\{storyFile\}\}/$story_file}"
   instructions="${instructions//\{\{storyId\}\}/$story_id}"
   storyloop_workdir_header "$workdir"
-  storyloop_crew_block swe
-  storyloop_agent_block "$cfg" swe
+  storyloop_crew_block closeout
+  storyloop_agent_block "$cfg" closeout
   cat <<EOF
-The quality engineer passed story ${story_id} in round ${round}. Finalize the records now.
+You close out story ${story_id} after QE PASS, CI PASS, and a human confirmation to merge.
+
+Follow the story-closeout skill at ${closeout_skill}/SKILL.md. Use its scripts. They load the GitHub token themselves and do not print it. Do not run gh auth login.
+
+Asset repository: ${workdir}
+Story file: ${story_file}
+Implementation pull request: ${pr_url}
+Verified commit: ${verified_sha}
+Story worktree: ${story_workdir}
+Story branch: ${story_branch}
+Merge method: ${merge_method}
+Merge timeout: ${merge_timeout} seconds
+Run evidence: ${run_dir}
+QE report: ${qe_report}
+
+The working directory above is the asset repository root. You may also run commands in the story worktree and in the status worktree named by prepare-status-worktree.sh. Do not edit any other checkout.
+
+Human confirmation is already recorded. Pass --human-confirmed true to qualify-pr.sh. Do not invent any other confirmation.
+
+Order:
+1. Qualify the implementation pull request with qualify-pr.sh. Pass --repo ${workdir} --url ${pr_url} --sha ${verified_sha} --story-id ${story_id} --qe-passed true --ci-passed true --human-confirmed true --kind implementation --workdir ${story_workdir} --branch ${story_branch}.
+2. Merge it with merge.py. Pass --repo ${workdir} --url ${pr_url} --sha ${verified_sha} --method ${merge_method} --timeout ${merge_timeout}.
+3. Clean up the story worktree with cleanup-worktree.sh. Pass --repo ${workdir} --workdir ${story_workdir} --branch ${story_branch} --merged-sha ${verified_sha}.
+4. Create the status worktree with prepare-status-worktree.sh. Pass --repo ${workdir} --story-id ${story_id}. Work only there for document edits.
+5. Review story documents against the QE report and these finalize instructions:
 
 ${instructions}
 
-Touch only status and documentation records. Do not change product code in this step. Report which files you edited. $(storyloop_secret_rule)
+Touch only status and documentation records. Do not change product code.
 EOF
+  python3 - "$cfg" <<'PY'
+import json, sys
+cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+cmds = cfg.get("finalizeChecks") or []
+if cmds:
+    print("Run these finalize checks in the status worktree. Each must exit 0:")
+    for c in cmds:
+        print(f"- `{c}`")
+PY
+  cat <<EOF
+
+6. Commit the status documents on story-status/${story_id}. Open a pull request into the default branch.
+EOF
+  if [ -n "$pr_skill" ]; then
+    echo "Follow the raise-github-pull-request skill at ${pr_skill}/SKILL.md to open the status pull request. Use its token scripts. The title summarizes the document change."
+  else
+    echo "Open the status pull request with gh. Load GH_TOKEN from the story-closeout scripts. The title summarizes the document change. Never force-push, never push the default branch, never skip hooks."
+  fi
+  cat <<EOF
+7. Qualify the status pull request with --kind status. Pass the status worktree HEAD as --sha, the status worktree as --workdir, and story-status/${story_id} as --branch. CI may still be pending. Wait for its checks with merge.py using that same status SHA, then merge it. If merge is blocked by review or conflicts, stop and report.
+8. Clean up the status worktree with cleanup-worktree.sh. Pass --repo ${workdir}, the status worktree as --workdir, story-status/${story_id} as --branch, and the status SHA as --merged-sha. Run sync-base.sh --repo ${workdir}.
+9. Do not merge a lesson pull request. Do not mark a round-limit story Done.
+
+$(storyloop_secret_rule)
+EOF
+  if [ "$allow_no_checks" = 1 ]; then
+    echo "This repository was declared to have no CI. You may pass --allow-no-checks to merge.py."
+  fi
+  cat <<EOF
+
+Finish your reply with exactly one fenced json block and nothing after it, matching:
+\`\`\`json
+{
+  "storyId": "${story_id}",
+  "status": "done | failed",
+  "implementationPrUrl": "${pr_url}",
+  "implementationMerged": true,
+  "storyWorktreeRemoved": true,
+  "statusPrUrl": "https://github.com/owner/repo/pull/N",
+  "statusPrMerged": true,
+  "statusWorktreeRemoved": true,
+  "error": "only for failed"
+}
+\`\`\`
+EOF
+}
+
+storyloop_closeout_reformat_prompt() {
+  local workdir="$1"
+  storyloop_workdir_header "$workdir"
+  storyloop_crew_block closeout
+  echo "Your last reply did not contain a valid report. Reply with only the single fenced json block in the required closeout schema, based on the closeout you already did. Do not run anything new."
 }
 
 storyloop_qe_prompt() {
@@ -255,7 +334,8 @@ PY
 4. For each criterion, gather direct evidence: command output or file:line. Mark it pass, fail, or unverifiable. Use unverifiable only when the check needs something this environment lacks (another OS, a physical machine, real credentials). Say what is missing.
 5. Check scope: flag work that belongs to a later story, and flag missing tests for logic the story adds.
 6. Check that any notes or documentation the engineer wrote describe only behavior you saw.
-7. If the work depends on an open decision or gate the story says to stop at, and the engineer guessed its answer, set verdict BLOCKED_ON_GATE and name it in gateId.
+7. Do not fail the story only because its status is not Done. Status updates happen after the implementation pull request is merged.
+8. If the work depends on an open decision or gate the story says to stop at, and the engineer guessed its answer, set verdict BLOCKED_ON_GATE and name it in gateId.
 $(storyloop_json_list_bullets "$cfg" qeChecks)
 
 EOF
@@ -330,7 +410,7 @@ storyloop_pr_prompt() {
   storyloop_secret_rule
   echo
   echo "Rules:"
-  echo "- Do not change product code. You may commit leftover story-status edits that belong on this branch, following the skill's commit rules."
+  echo "- Do not change product code. Do not edit story status. Status updates happen after this pull request is merged."
   echo "- Do not commit .env, credentials, or key files."
   echo "- If a pull request is already open for this branch, push if needed and return that URL. Do not open a second one."
   echo "- Title and body must cover every commit since the base branch, not only the latest."
@@ -446,7 +526,7 @@ Rules for you:
 - Do not push or merge the default branch.
 - $(storyloop_secret_rule)
 
-role must be shared, swe, qe, pr, ci, or learn. target must be .story-loop.crew/<role>.md.
+role must be shared, swe, qe, pr, ci, learn, or closeout. target must be .story-loop.crew/<role>.md.
 
 Finish your reply with exactly one fenced json block and nothing after it, matching:
 \`\`\`json
@@ -534,6 +614,7 @@ storyloop_hang_recover_prompt() {
     CI) storyloop_crew_block ci ;;
     PR) storyloop_crew_block pr ;;
     LEARN) storyloop_crew_block learn ;;
+    CLOSEOUT) storyloop_crew_block closeout ;;
     *) storyloop_crew_block swe ;;
   esac
   cat <<EOF
@@ -558,6 +639,9 @@ EOF
       ;;
     LEARN)
       echo "Stay crew-only. You may edit only .story-loop.crew/ in this worktree. Do not change product code, stories, or skill cards. Do not push or merge the default branch."
+      ;;
+    CLOSEOUT)
+      echo "Continue the closeout skill. Qualify before merging. Do not merge a lesson pull request. Do not invent a human confirmation."
       ;;
     *)
       echo "You may edit the working tree to fix the hang, then finish the original engineer task."

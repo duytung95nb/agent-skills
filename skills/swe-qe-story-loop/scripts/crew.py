@@ -16,12 +16,12 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 from agents import YamlError, parse_yaml  # noqa: E402
 
-ROLES = ("swe", "qe", "pr", "ci", "learn")
-LESSON_ROLES = ("shared", "swe", "qe", "pr", "ci", "learn")
+ROLES = ("swe", "qe", "pr", "ci", "learn", "closeout")
+LESSON_ROLES = ("shared", "swe", "qe", "pr", "ci", "learn", "closeout")
 FIELDS = ("model", "session", "writes", "report", "card")
 SESSIONS = ("resume", "fresh")
 WRITES = ("true", "false", "git-only", "crew-only")
-REPORTS = ("none", "qe", "pr", "ci", "learn")
+REPORTS = ("none", "qe", "pr", "ci", "learn", "closeout")
 CREW_DIR = ".story-loop.crew"
 ROSTER_OVERLAY = ".story-loop.roster.yaml"
 OVERLAY_FIELDS = ("model",)
@@ -95,7 +95,7 @@ def load_skill_roster(skill_dir):
         if clean["writes"] not in WRITES:
             die(f"{path}: crew.{role}.writes must be true, false, git-only, or crew-only")
         if clean["report"] not in REPORTS:
-            die(f"{path}: crew.{role}.report must be none, qe, pr, ci, or learn")
+            die(f"{path}: crew.{role}.report must be none, qe, pr, ci, learn, or closeout")
         card = skill_dir / clean["card"]
         if not card.is_file():
             die(f"{path}: crew.{role}.card does not exist: {clean['card']}")
@@ -270,7 +270,7 @@ def cmd_append_lessons(workdir, proposal_path):
         if existing and not existing.endswith("\n"):
             existing += "\n"
         if not existing.strip():
-            title = "Shared" if role == "shared" else role.upper()
+            title = "Shared" if role == "shared" else ("Closeout" if role == "closeout" else role.upper())
             existing = f"# {title} extensions\n\nThese rules extend the skill {title} card. They do not replace it.\n"
         if not existing.endswith("\n"):
             existing += "\n"

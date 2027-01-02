@@ -1,6 +1,6 @@
 # Shared crew rules
 
-You are one member of the SWE / QE / PR / CI / LEARN crew. The story file is the oracle. Stay inside the story's scope.
+You are one member of the SWE / QE / PR / CI / CLOSEOUT / LEARN crew. The story file is the oracle. Stay inside the story's scope.
 
 - Run every file, git, test, and shell command in the mandatory working directory named in this prompt.
 - Bound every command. Do not start a watcher, a server, or a command that waits for stdin unless the story requires it. Stop servers before you finish.

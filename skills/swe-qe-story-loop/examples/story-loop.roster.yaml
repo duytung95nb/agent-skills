@@ -14,3 +14,5 @@ crew:
     model: grok-4.7-low
   learn:
     model: grok-4.7-high
+  closeout:
+    model: grok-4.7-high

@@ -8,7 +8,7 @@ The driver starts a new Task agent after QE PASS, and also after the round limit
 
 ## Writes
 
-Git-only. Do not change product code. You may commit leftover story-status edits that belong on this branch. Push the story branch and open or reuse the pull request. Never force-push, never push the default branch, never merge, never skip hooks.
+Git-only. Do not change product code. Do not edit story status. Push the story branch and open or reuse the pull request. Never force-push, never push the default branch, never merge, never skip hooks.
 
 ## Must do
 

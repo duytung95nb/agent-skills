@@ -1,7 +1,7 @@
 # Crew roster. The driver reads this file for every run.
 # session: resume keeps the same Task agent; fresh starts a new one.
 # writes: true may edit the worktree; false is read-only; git-only may
-# commit leftover status files and push, and must not change product code;
+# push the story branch and open a pull request, and must not change product code;
 # crew-only may edit only .story-loop.crew/ in the learn worktree.
 # report: none, or the JSON schema that role must return.
 # card: role file under this skill, injected into that agent's prompt.
@@ -37,3 +37,9 @@ crew:
     writes: crew-only
     report: learn
     card: crew/learn.md
+  closeout:
+    model: grok-4.7-low
+    session: fresh
+    writes: true
+    report: closeout
+    card: crew/closeout.md

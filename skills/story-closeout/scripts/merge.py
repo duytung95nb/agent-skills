@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Wait for CI and mergeability, merge the pull request, then remove the worktree.
+"""Wait for CI and mergeability, then merge the pull request.
 
 Progress goes to stderr. Stdout is one JSON object. Exit 0 once the pull
 request is merged, 1 when it was not merged. The token is never printed.
+Worktree cleanup is a separate script.
 """
 import argparse
 import json
@@ -142,36 +143,10 @@ def wait_and_merge(args, env):
         time.sleep(interval)
 
 
-def cleanup(args, merged_sha):
-    """Remove the story worktree and local branch. Never forces away local work."""
-    result = {"worktreeRemoved": False, "branchDeleted": False, "warnings": []}
-    if not args.branch or Path(args.workdir).resolve() == Path(args.repo).resolve():
-        return result
-    if Path(args.workdir).is_dir():
-        removed = run(["git", "worktree", "remove", args.workdir], args.repo)
-        if removed.returncode:
-            result["warnings"].append("worktree kept: " + removed.stderr.strip())
-            return result
-    result["worktreeRemoved"] = True
-    tip = run(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{args.branch}"], args.repo)
-    if tip.returncode:
-        result["branchDeleted"] = True
-    elif tip.stdout.strip() != merged_sha:
-        result["warnings"].append(f"branch {args.branch} kept: it has commits that were not merged")
-    else:
-        # -D because a squash or rebase merge leaves the branch "unmerged" to git.
-        deleted = run(["git", "branch", "-D", args.branch], args.repo)
-        result["branchDeleted"] = not deleted.returncode
-        if deleted.returncode:
-            result["warnings"].append("branch kept: " + deleted.stderr.strip())
-    return result
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("repo", "workdir", "url", "sha"):
+    for name in ("repo", "url", "sha"):
         parser.add_argument(f"--{name}", required=True)
-    parser.add_argument("--branch", default="")
     parser.add_argument("--method", choices=("squash", "merge", "rebase"), default="squash")
     parser.add_argument("--timeout", type=int, default=1800)
     parser.add_argument("--allow-no-checks", action="store_true")
@@ -182,10 +157,7 @@ def main():
         json.dump({"merged": False, "error": str(error)}, sys.stdout)
         sys.exit(1)
     log("merged")
-    result = cleanup(args, merged_sha)
-    for warning in result["warnings"]:
-        log(warning)
-    json.dump(dict(result, merged=True), sys.stdout)
+    json.dump({"merged": True, "sha": merged_sha}, sys.stdout)
 
 
 if __name__ == "__main__":

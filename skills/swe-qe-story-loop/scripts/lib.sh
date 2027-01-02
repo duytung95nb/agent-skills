@@ -220,6 +220,20 @@ storyloop_pr_skill_dir() {
   return 1
 }
 
+storyloop_closeout_skill_dir() {
+  local here="$1"
+  local skill candidates=()
+  [ -n "${STORY_LOOP_CLOSEOUT_SKILL_DIR:-}" ] && candidates+=("$STORY_LOOP_CLOSEOUT_SKILL_DIR")
+  candidates+=("$(cd "$here/../../story-closeout" 2>/dev/null && pwd)")
+  candidates+=("$HOME/.cursor/skills/story-closeout")
+  candidates+=("$HOME/.agents/skills/story-closeout")
+  candidates+=("$HOME/.claude/skills/story-closeout")
+  for skill in "${candidates[@]}"; do
+    [ -n "$skill" ] && [ -f "$skill/SKILL.md" ] && { printf '%s\n' "$skill"; return 0; }
+  done
+  return 1
+}
+
 # ---------------------------------------------------------------------------
 # JSON / config / story / reports (python3)
 # ---------------------------------------------------------------------------
@@ -640,6 +654,26 @@ def parse_pr(obj):
     return obj
 
 
+def parse_closeout(obj):
+    if not isinstance(obj, dict):
+        raise ValueError("report is not an object")
+    for key in ("storyId", "status"):
+        if key not in obj:
+            raise ValueError(f"missing {key}")
+    if obj["status"] not in ("done", "failed"):
+        raise ValueError("invalid closeout status")
+    if obj["status"] == "failed":
+        if not obj.get("error"):
+            raise ValueError("error is required when status is failed")
+        return obj
+    for key in ("implementationMerged", "statusPrMerged"):
+        if obj.get(key) is not True:
+            raise ValueError(f"{key} must be true when status is done")
+    if not obj.get("implementationPrUrl") or not obj.get("statusPrUrl"):
+        raise ValueError("implementationPrUrl and statusPrUrl are required when status is done")
+    return obj
+
+
 def parse_learn(obj):
     if not isinstance(obj, dict):
         raise ValueError("report is not an object")
@@ -655,7 +689,7 @@ def parse_learn(obj):
         raise ValueError("NONE cannot include lessons")
     if obj["verdict"] == "PROPOSE" and not lessons:
         raise ValueError("PROPOSE requires at least one lesson")
-    allowed_roles = ("shared", "swe", "qe", "pr", "ci", "learn")
+    allowed_roles = ("shared", "swe", "qe", "pr", "ci", "learn", "closeout")
     counts = {}
     for lesson in lessons:
         if not isinstance(lesson, dict):
@@ -770,6 +804,15 @@ def cmd_parse_ci(path):
     dump({"report": report, "defects": ci_failures_as_defects(report)})
 
 
+def cmd_parse_closeout(path):
+    text = Path(path).read_text(encoding="utf-8")
+    try:
+        report = parse_closeout(extract_json(text))
+    except (ValueError, json.JSONDecodeError) as e:
+        die(str(e))
+    dump(report)
+
+
 def cmd_parse_learn(path):
     text = Path(path).read_text(encoding="utf-8")
     try:
@@ -827,6 +870,7 @@ COMMANDS = {
     "parse_pr": lambda: cmd_parse_pr(sys.argv[2]),
     "parse_ci": lambda: cmd_parse_ci(sys.argv[2]),
     "parse_learn": lambda: cmd_parse_learn(sys.argv[2]),
+    "parse_closeout": lambda: cmd_parse_closeout(sys.argv[2]),
     "get": lambda: cmd_get(sys.argv[2], sys.argv[3]),
     "merge_state": lambda: cmd_merge_state(sys.argv[2], sys.argv[3]),
     "merge_state_file": lambda: cmd_merge_state_file(sys.argv[2], sys.argv[3]),

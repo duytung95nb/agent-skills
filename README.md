@@ -159,7 +159,7 @@ React composition patterns that scale. Helps avoid boolean prop proliferation th
 
 ### swe-qe-story-loop
 
-Implement a user story with a software-engineer agent, verify it with a fresh quality-engineer agent, loop defects back until QE passes, then open a GitHub pull request with a dedicated agent (`gemini-3-flash`), check CI with a dedicated agent, fix CI failures, and merge it. If QE still fails at the round limit, the PR is opened anyway with remaining defects listed, CI is still checked, and the PR is not merged. After a finished feature run, a lesson agent may propose reusable crew lessons and open a separate pull request into the default branch. Bash driver; the parent Cursor chat starts each agent with the Task tool.
+Implement a user story with a software-engineer agent, verify it with a fresh quality-engineer agent, loop defects back until QE passes, then open a GitHub pull request with a dedicated agent (`gemini-3-flash`), check CI with a dedicated agent, and fix CI failures. After QE PASS and CI PASS, wait for a human to confirm the merge, then start a closeout agent that follows `story-closeout`. If QE still fails at the round limit, the PR is opened anyway with remaining defects listed, CI is still checked, and the PR is not merged. After a finished feature run, a lesson agent may propose reusable crew lessons and open a separate pull request into the default branch. Bash driver; the parent Cursor chat starts each agent with the Task tool.
 
 **Use when:**
 
@@ -179,12 +179,30 @@ Implement a user story with a software-engineer agent, verify it with a fresh qu
 - After QE PASS, a new PR agent pushes the story branch and opens a GitHub pull request (`--no-pr` to skip)
 - After the round limit without a pass, skip Done status and open a PR that lists remaining defects
 - After the PR, a new CI agent waits until every check finishes; CI failures go back to SWE, then the PR is updated and CI is checked again
-- After QE PASS and CI PASS, confirms CI and a conflict-free branch, merges the PR, and removes the worktree (`--no-merge` to stop after CI is green)
+- After QE PASS and CI PASS, stops and asks a human to confirm merge; after `--resume --confirm-merge`, a CLOSEOUT agent merges the implementation PR, updates story status on a separate PR, and cleans up both worktrees (`--no-merge` to stop after CI is green)
 - Repo rules live in `.story-loop.json` (example included for a docs-driven Electron project)
 - The crew roster (`crew/roster.yaml`) sets each role's model, session, and write policy; `.story-loop.roster.yaml` can overlay models for one repo; an optional `.story-loop.agents.yaml` can add persona, instructions, extra context, or skills
 - Asset repos may extend every crew card from committed `.story-loop.crew/` files; after a finished run, LEARN can open a lesson pull request into the default branch (`--no-learn` to skip)
 
-**Requires:** Python 3 and `GH_TOKEN` when opening a PR. Each run spends Cursor usage; use `--dry-run` first.
+**Requires:** Python 3 and `GH_TOKEN` when opening a PR. Install `story-closeout` and `raise-github-pull-request` next to this skill. Each run spends Cursor usage; use `--dry-run` first.
+
+### story-closeout
+
+Merge a human-confirmed story implementation pull request, clean up the story worktree, update story status in the asset repository on a separate pull request, then merge that status pull request and clean up its worktree.
+
+**Use when:**
+- The SWE/QE story loop has QE PASS and CI PASS and a human confirmed the merge
+- "Close out US-07"
+- "Merge the story PR and mark it Done"
+- "Clean up the story worktree after merge"
+
+**Features:**
+- Qualify refuses a round-limit PR, a dirty worktree, a missing human confirmation, or a head SHA QE did not verify
+- Merge waits for checks and mergeability, uses `--match-head-commit`, and never uses `--admin`
+- Status updates happen on `story-status/<id>` after the implementation PR is merged
+- Cleanup never discards local work
+
+**Requires:** `git`, `gh`, `python3`, and a GitHub token in `GH_TOKEN` (environment or `.env`). No `gh auth login`.
 
 ### raise-github-pull-request
 

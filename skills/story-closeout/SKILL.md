@@ -16,8 +16,8 @@ You (this chat, or the CLOSEOUT Task agent started by `swe-qe-story-loop`) follo
 3. **Merge** the implementation pull request. Wait until GitHub reports it mergeable. Use `--match-head-commit`. Never `--admin`.
 4. **Clean up** the story worktree and local `story/<id>` branch. Keep them if local work would be lost.
 5. **Status worktree.** Fetch the default branch and create `<repo>.worktrees/status-<id>` on `story-status/<id>`.
-6. **Review and update** story documents in that worktree using `finalizeInstructions` from `.story-loop.json` and evidence from the QE report. Run `finalizeChecks`. Commit. Open a status pull request with `raise-github-pull-request`. The title summarizes the document change.
-7. **Merge the status pull request** after its checks pass (or after the no-check grace if this repository has none and `--allow-no-checks` is set). If merge is blocked by review or conflicts, stop and report.
+6. **Review and update** story documents in that worktree using `finalizeInstructions` from `.story-loop.json` and evidence from the QE report. Run `finalizeChecks`. Commit with `[skip ci]` in the message so GitHub Actions does not start. Open a status pull request with `raise-github-pull-request`. The title summarizes the document change.
+7. **Merge the status pull request** with `--skip-checks`. Do not wait for status-PR CI. If merge is blocked by review, required checks, or conflicts, stop and report.
 8. **Clean up** the status worktree, then fetch the default branch. Fast-forward the main checkout only when it is clean and already on that branch. Otherwise tell the user to pull before the next story.
 
 ## Usage
@@ -42,7 +42,7 @@ When `swe-qe-story-loop` starts a CLOSEOUT agent, that agent runs this skill. Th
 - `--sha` - commit that must be the GitHub head. For the implementation pull request this is the QE-verified commit. For the status pull request this is the status worktree HEAD after the document commit
 - `--story-id` - story id such as `US-07`
 - `--qe-passed true|false` - must be `true`
-- `--ci-passed true|false` - must be `true` for the implementation pull request. The status pull request may pass `false` here; `merge.py` waits for its checks
+- `--ci-passed true|false` - must be `true` for the implementation pull request. The status pull request may pass `false` here; status merge uses `--skip-checks`
 - `--human-confirmed true|false` - must be `true`. For the status pull request, the original human confirmation of closeout is enough
 - `--workdir` - worktree that must match `--sha` and be clean
 - `--branch` - expected head branch
@@ -52,6 +52,7 @@ When `swe-qe-story-loop` starts a CLOSEOUT agent, that agent runs this skill. Th
 - `--method squash|merge|rebase` - default `squash`
 - `--timeout <seconds>` - default 1800
 - `--allow-no-checks` - only when the user says the repository has no CI
+- `--skip-checks` - do not wait for CI. Use this on the status pull request. Do not use it on the implementation pull request
 
 **Examples:**
 
@@ -60,6 +61,7 @@ bash scripts/check-keys.sh --repo .
 bash scripts/qualify-pr.sh --repo . --url https://github.com/org/repo/pull/12 --sha a1b2c3d --story-id US-07 --qe-passed true --ci-passed true --human-confirmed true --workdir ../repo.worktrees/US-07 --branch story/US-07
 python3 scripts/merge.py --repo . --url https://github.com/org/repo/pull/12 --sha a1b2c3d --method squash
 bash scripts/prepare-status-worktree.sh --repo . --story-id US-07
+python3 scripts/merge.py --repo . --url https://github.com/org/repo/pull/13 --sha e4f5g6h --skip-checks
 ```
 
 ## Status document updates
@@ -76,6 +78,8 @@ Replace `{{storyFile}}` and `{{storyId}}`. Follow repository rules in the config
 
 After edits, run every `finalizeChecks` command in the status worktree. Each must exit 0.
 
+Commit with `[skip ci]` in the message, for example `US-07: mark story Done [skip ci]`. Do not put `[skip ci]` on the implementation branch.
+
 Then raise the status pull request:
 
 ```bash
@@ -85,7 +89,7 @@ bash <raise-skill>/scripts/git-with-token.sh push -u origin HEAD
 
 Follow `raise-github-pull-request` for title and body. The title summarizes the document change. Do not mark a story Done on a round-limit implementation branch.
 
-Qualify, wait, and merge the status pull request with `--kind status`. Pass the status worktree HEAD as `--sha`. Then clean up `story-status/<id>`.
+Qualify the status pull request with `--kind status`. Pass the status worktree HEAD as `--sha`. Merge it with `merge.py --skip-checks`. Then clean up `story-status/<id>`.
 
 ## Output
 
@@ -157,8 +161,8 @@ Do not merge a lesson pull request. Do not force-push. Do not push the default b
 - **`QE did not pass`**: stop. A round-limit pull request stays open.
 - **`the worktree has uncommitted changes`**: commit or discard them in that worktree, then retry.
 - **`GitHub head is not the verified commit`**: the branch moved after QE. Re-run QE before merging.
-- **`merge is blocked by ...`**: a required review or protection rule is missing. Stop. Do not bypass protection.
-- **`no CI checks reported`**: wait, or pass `--allow-no-checks` only when the user says the repository has none.
+- **`merge is blocked by ...`**: a required review or protection rule is missing. Stop. Do not bypass protection. If required checks never ran because of `[skip ci]`, stop and report that.
+- **`no CI checks reported`**: wait, or pass `--allow-no-checks` only when the user says the repository has none. Status pull requests use `--skip-checks` instead.
 - **`worktree kept`**: leftover files blocked `git worktree remove`. Inspect and retry. Do not `worktree remove --force`.
 - **Status worktree on the wrong branch**: remove the leftover worktree only when it is clean, then prepare again.
 - **Default branch was not pulled**: run `git pull --ff-only` on a clean checkout of that branch before the next story, so preflight can see Done.

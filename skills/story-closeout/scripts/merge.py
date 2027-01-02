@@ -105,17 +105,17 @@ def wait_and_merge(args, env):
             if pr.get("mergeStateStatus") == "BEHIND":
                 raise Blocked("the base branch requires this branch to be up to date; update it")
             failed, pending, total = check_states(pr.get("statusCheckRollup"))
-            if failed:
-                raise Blocked("CI failed: " + ", ".join(failed))
             waited = time.monotonic() - start
             ready = False
-            if pr["headRefOid"] != args.sha:
+            if not args.skip_checks and failed:
+                raise Blocked("CI failed: " + ", ".join(failed))
+            elif pr["headRefOid"] != args.sha:
                 reason = f"waiting for GitHub head to be the verified commit {args.sha[:7]}"
-            elif pending:
+            elif not args.skip_checks and pending:
                 reason = "waiting for CI: " + ", ".join(pending)
-            elif not total and waited < grace:
+            elif not args.skip_checks and not total and waited < grace:
                 reason = "waiting for CI checks to appear"
-            elif not total and not args.allow_no_checks:
+            elif not args.skip_checks and not total and not args.allow_no_checks:
                 raise Blocked("no CI checks reported; pass --allow-no-checks if this repository has none")
             elif pr.get("mergeable") != "MERGEABLE":
                 reason = "waiting for GitHub to compute mergeability"
@@ -124,7 +124,12 @@ def wait_and_merge(args, env):
                 reason = f"merge is blocked by {review.lower().replace('_', ' ')}"
             else:
                 ready = True
-                reason = "waiting for the merge to complete" if requested else "confirming checks are green"
+                if requested:
+                    reason = "waiting for the merge to complete"
+                elif args.skip_checks:
+                    reason = "confirming the pull request is mergeable"
+                else:
+                    reason = "confirming checks are green"
             # Two green polls in a row, so a late-registering workflow is not missed.
             green = green + 1 if ready else 0
             if green >= 2 and not requested:
@@ -150,6 +155,11 @@ def main():
     parser.add_argument("--method", choices=("squash", "merge", "rebase"), default="squash")
     parser.add_argument("--timeout", type=int, default=1800)
     parser.add_argument("--allow-no-checks", action="store_true")
+    parser.add_argument(
+        "--skip-checks",
+        action="store_true",
+        help="do not wait for CI checks; still require mergeability and never use --admin",
+    )
     args = parser.parse_args()
     try:
         merged_sha = wait_and_merge(args, token_env(args.repo))

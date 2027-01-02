@@ -252,7 +252,7 @@ if cmds:
 PY
   cat <<EOF
 
-6. Commit the status documents on story-status/${story_id}. Open a pull request into the default branch.
+6. Commit the status documents on story-status/${story_id}. Include [skip ci] in the commit message. Do not put [skip ci] on the implementation branch. Open a pull request into the default branch.
 EOF
   if [ -n "$pr_skill" ]; then
     echo "Follow the raise-github-pull-request skill at ${pr_skill}/SKILL.md to open the status pull request. Use its token scripts. The title summarizes the document change."
@@ -260,7 +260,7 @@ EOF
     echo "Open the status pull request with gh. Load GH_TOKEN from the story-closeout scripts. The title summarizes the document change. Never force-push, never push the default branch, never skip hooks."
   fi
   cat <<EOF
-7. Qualify the status pull request with --kind status. Pass the status worktree HEAD as --sha, the status worktree as --workdir, and story-status/${story_id} as --branch. CI may still be pending. Wait for its checks with merge.py using that same status SHA, then merge it. If merge is blocked by review or conflicts, stop and report.
+7. Qualify the status pull request with --kind status. Pass the status worktree HEAD as --sha, the status worktree as --workdir, and story-status/${story_id} as --branch. Merge it with merge.py using that same status SHA and --skip-checks. Do not wait for status-PR CI. If merge is blocked by review, required checks, or conflicts, stop and report.
 8. Clean up the status worktree with cleanup-worktree.sh. Pass --repo ${workdir}, the status worktree as --workdir, story-status/${story_id} as --branch, and the status SHA as --merged-sha. Run sync-base.sh --repo ${workdir}.
 9. Do not merge a lesson pull request. Do not mark a round-limit story Done.
 

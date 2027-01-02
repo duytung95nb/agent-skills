@@ -199,7 +199,7 @@ Merge a human-confirmed story implementation pull request, clean up the story wo
 **Features:**
 - Qualify refuses a round-limit PR, a dirty worktree, a missing human confirmation, or a head SHA QE did not verify
 - Merge waits for checks and mergeability, uses `--match-head-commit`, and never uses `--admin`
-- Status updates happen on `story-status/<id>` after the implementation PR is merged
+- Status updates happen on `story-status/<id>` after the implementation PR is merged; the status commit uses `[skip ci]` and the status merge uses `--skip-checks`
 - Cleanup never discards local work
 
 **Requires:** `git`, `gh`, `python3`, and a GitHub token in `GH_TOKEN` (environment or `.env`). No `gh auth login`.

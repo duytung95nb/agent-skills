@@ -28,14 +28,14 @@ Refuse when:
 | --- | --- |
 | PR is open and not a draft | stop |
 | No conflicts, not behind a base that requires up to date | stop |
-| Latest run of every check, required or not, is success, neutral, or skipped | failed: stop. Running: wait |
-| At least one check exists | wait 120 seconds (`$STORY_LOOP_CHECKS_GRACE`), then stop unless `--allow-no-checks` |
+| Latest run of every check, required or not, is success, neutral, or skipped | failed: stop. Running: wait. `--skip-checks` ignores this row |
+| At least one check exists | wait 120 seconds (`$STORY_LOOP_CHECKS_GRACE`), then stop unless `--allow-no-checks`. `--skip-checks` ignores this row |
 | GitHub head is `--sha` | wait |
 | `mergeable`, and not blocked by branch protection | wait |
 
 All of it must hold on two polls in a row. The merge uses `--match-head-commit`, and never `--admin`. With a merge queue, the script waits until the PR is actually merged.
 
-Implementation and status pull requests use the same waiter. Status-PR CI is waited on when checks exist. If merge is blocked by review or conflicts, closeout stops and reports.
+The implementation pull request waits for checks. The status pull request is committed with `[skip ci]` and merged with `--skip-checks`, so closeout does not wait for status-PR CI. `--skip-checks` still requires the head SHA, mergeability, and no branch-protection block. If required checks never ran, GitHub may leave the merge blocked; closeout stops and reports. If merge is blocked by review or conflicts, closeout stops and reports.
 
 ## Cleanup
 

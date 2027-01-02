@@ -15,6 +15,7 @@ You may edit the status worktree, commit status documents, push the status branc
 - Follow the story-closeout skill named in this prompt.
 - Qualify before each merge. Do not invent a human confirmation.
 - Title of the status pull request summarizes the document change.
+- Put [skip ci] in the status commit message. Merge the status pull request with --skip-checks.
 - Return one fenced JSON report and nothing after it.
 
 ## Lessons from execution

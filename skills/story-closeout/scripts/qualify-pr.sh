@@ -1,11 +1,13 @@
 #!/bin/bash
-# Refuse a pull request that is not a human-confirmed, QE-passed, CI-passed story
-# implementation. Prints one JSON object on stdout. Never prints a token.
+# Refuse a pull request that is not a QE-passed, CI-passed story implementation
+# authorized for closeout. Prints one JSON object on stdout. Never prints a token.
 #
 # Usage:
 #   qualify-pr.sh --repo <path> --url <pr-url> --sha <verified-sha> --story-id <id>
 #     --qe-passed true|false --ci-passed true|false --human-confirmed true|false
-#     [--workdir <path>] [--branch <name>] [--kind implementation|status]
+#     [--auto-closeout true|false] [--workdir <path>] [--branch <name>]
+#     [--kind implementation|status]
+# Closeout is authorized when --human-confirmed true or --auto-closeout true.
 set -euo pipefail
 
 case "$-" in
@@ -21,12 +23,13 @@ STORY_ID=""
 QE_PASSED=""
 CI_PASSED=""
 HUMAN_CONFIRMED=""
+AUTO_CLOSEOUT="false"
 WORKDIR=""
 BRANCH=""
 KIND="implementation"
 
 usage() {
-  echo "usage: qualify-pr.sh --repo <path> --url <pr-url> --sha <sha> --story-id <id> --qe-passed true|false --ci-passed true|false --human-confirmed true|false [--workdir <path>] [--branch <name>] [--kind implementation|status]" >&2
+  echo "usage: qualify-pr.sh --repo <path> --url <pr-url> --sha <sha> --story-id <id> --qe-passed true|false --ci-passed true|false --human-confirmed true|false [--auto-closeout true|false] [--workdir <path>] [--branch <name>] [--kind implementation|status]" >&2
   exit 2
 }
 
@@ -41,6 +44,7 @@ while [ "$#" -gt 0 ]; do
     --qe-passed) QE_PASSED="${2:-}"; shift 2 ;;
     --ci-passed) CI_PASSED="${2:-}"; shift 2 ;;
     --human-confirmed) HUMAN_CONFIRMED="${2:-}"; shift 2 ;;
+    --auto-closeout) AUTO_CLOSEOUT="${2:-}"; shift 2 ;;
     --workdir) WORKDIR="${2:-}"; shift 2 ;;
     --branch) BRANCH="${2:-}"; shift 2 ;;
     --kind) KIND="${2:-}"; shift 2 ;;
@@ -54,6 +58,10 @@ done
 case "$KIND" in
   implementation|status) ;;
   *) die "--kind must be implementation or status" ;;
+esac
+case "$AUTO_CLOSEOUT" in
+  true|false) ;;
+  *) die "--auto-closeout must be true or false" ;;
 esac
 
 emit() {
@@ -83,8 +91,8 @@ fi
 if [ "$KIND" = "implementation" ] && [ "$CI_PASSED" != "true" ]; then
   refuse "CI did not pass"
 fi
-if [ "$HUMAN_CONFIRMED" != "true" ]; then
-  refuse "a human has not confirmed the merge"
+if [ "$HUMAN_CONFIRMED" != "true" ] && [ "$AUTO_CLOSEOUT" != "true" ]; then
+  refuse "a human has not confirmed the merge and automatic closeout was not requested"
 fi
 
 if [ -n "$WORKDIR" ] && [ -d "$WORKDIR" ]; then

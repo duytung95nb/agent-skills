@@ -6,6 +6,7 @@
 # `gh auth git-credential`, which reads GH_TOKEN from the environment.
 #
 # Usage: git-with-token.sh push -u origin HEAD
+#        git-with-token.sh push origin --delete story/US-07
 #        git-with-token.sh fetch origin main
 #        git-with-token.sh pull --ff-only
 set -u
@@ -35,8 +36,6 @@ for arg in "$@"; do
 done
 
 if [ "$pushing" = true ]; then
-  branch="$(git branch --show-current 2>/dev/null || true)"
-  [ -n "$branch" ] || die "detached HEAD; create a branch before pushing"
   default=""
   default="$(git symbolic-ref --quiet refs/remotes/origin/HEAD 2>/dev/null || true)"
   default="${default#refs/remotes/origin/}"
@@ -47,8 +46,45 @@ if [ "$pushing" = true ]; then
       default=master
     fi
   fi
-  if [ -n "$default" ] && [ "$branch" = "$default" ]; then
-    die "refusing to push the default branch $default"
+
+  deleting=false
+  delete_targets=()
+  for arg in "$@"; do
+    case "$arg" in
+      --delete|-d) deleting=true ;;
+      :*) deleting=true; delete_targets+=("${arg#:}") ;;
+    esac
+  done
+  if [ "$deleting" = true ]; then
+    seen_delete_flag=false
+    for arg in "$@"; do
+      case "$arg" in
+        --delete|-d) seen_delete_flag=true ;;
+        push|origin|--*) ;;
+        *)
+          if [ "$seen_delete_flag" = true ]; then
+            delete_targets+=("$arg")
+          fi
+          ;;
+      esac
+    done
+    [ "${#delete_targets[@]}" -gt 0 ] || die "refusing to delete a remote branch without a branch name"
+    for target in "${delete_targets[@]}"; do
+      name="${target#refs/heads/}"
+      [ -n "$name" ] || die "refusing to delete a remote branch without a branch name"
+      if [ -n "$default" ] && [ "$name" = "$default" ]; then
+        die "refusing to delete the default branch $default"
+      fi
+      case "$name" in
+        main|master) die "refusing to delete the default branch $name" ;;
+      esac
+    done
+  else
+    branch="$(git branch --show-current 2>/dev/null || true)"
+    [ -n "$branch" ] || die "detached HEAD; create a branch before pushing"
+    if [ -n "$default" ] && [ "$branch" = "$default" ]; then
+      die "refusing to push the default branch $default"
+    fi
   fi
 fi
 

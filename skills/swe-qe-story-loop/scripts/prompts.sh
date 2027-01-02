@@ -202,16 +202,25 @@ storyloop_closeout_prompt() {
   local workdir="$1" story_id="$2" story_file="$3" cfg="$4" pr_url="$5" verified_sha="$6"
   local story_workdir="$7" story_branch="$8" closeout_skill="$9" pr_skill="${10:-}"
   local merge_method="${11:-squash}" merge_timeout="${12:-1800}" allow_no_checks="${13:-0}"
-  local run_dir="${14:-}" qe_report="${15:-}"
-  local instructions
+  local run_dir="${14:-}" qe_report="${15:-}" auto_closeout="${16:-0}"
+  local instructions human_confirmed auto_flag auth_line
   instructions="$(storyloop_json_get "$cfg" finalizeInstructions)"
   instructions="${instructions//\{\{storyFile\}\}/$story_file}"
   instructions="${instructions//\{\{storyId\}\}/$story_id}"
+  if [ "$auto_closeout" = 1 ]; then
+    human_confirmed="false"
+    auto_flag="true"
+    auth_line="The user requested automatic closeout after QE PASS and CI PASS. Pass --human-confirmed false --auto-closeout true to qualify-pr.sh. Do not invent a human confirmation."
+  else
+    human_confirmed="true"
+    auto_flag="false"
+    auth_line="Human confirmation is already recorded. Pass --human-confirmed true --auto-closeout false to qualify-pr.sh. Do not invent any other confirmation."
+  fi
   storyloop_workdir_header "$workdir"
   storyloop_crew_block closeout
   storyloop_agent_block "$cfg" closeout
   cat <<EOF
-You close out story ${story_id} after QE PASS, CI PASS, and a human confirmation to merge.
+You close out story ${story_id} after QE PASS and CI PASS.
 
 Follow the story-closeout skill at ${closeout_skill}/SKILL.md. Use its scripts. They load the GitHub token themselves and do not print it. Do not run gh auth login.
 
@@ -229,12 +238,12 @@ Agent communication files for this run live under agents/<role>/<nn>-<slug>/ in 
 
 The working directory above is the asset repository root. You may also run commands in the story worktree and in the status worktree named by prepare-status-worktree.sh. Do not edit any other checkout.
 
-Human confirmation is already recorded. Pass --human-confirmed true to qualify-pr.sh. Do not invent any other confirmation.
+${auth_line}
 
 Order:
-1. Qualify the implementation pull request with qualify-pr.sh. Pass --repo ${workdir} --url ${pr_url} --sha ${verified_sha} --story-id ${story_id} --qe-passed true --ci-passed true --human-confirmed true --kind implementation --workdir ${story_workdir} --branch ${story_branch}.
+1. Qualify the implementation pull request with qualify-pr.sh. Pass --repo ${workdir} --url ${pr_url} --sha ${verified_sha} --story-id ${story_id} --qe-passed true --ci-passed true --human-confirmed ${human_confirmed} --auto-closeout ${auto_flag} --kind implementation --workdir ${story_workdir} --branch ${story_branch}.
 2. Merge it with merge.py. Pass --repo ${workdir} --url ${pr_url} --sha ${verified_sha} --method ${merge_method} --timeout ${merge_timeout}.
-3. Clean up the story worktree with cleanup-worktree.sh. Pass --repo ${workdir} --workdir ${story_workdir} --branch ${story_branch} --merged-sha ${verified_sha}.
+3. Clean up the story worktree, local branch, and remote branch with cleanup-worktree.sh. Pass --repo ${workdir} --workdir ${story_workdir} --branch ${story_branch} --merged-sha ${verified_sha}.
 4. Create the status worktree with prepare-status-worktree.sh. Pass --repo ${workdir} --story-id ${story_id}. Work only there for document edits.
 5. Review story documents against the QE report and these finalize instructions:
 
@@ -261,8 +270,8 @@ EOF
     echo "Open the status pull request with gh. Load GH_TOKEN from the story-closeout scripts. The title summarizes the document change. Never force-push, never push the default branch, never skip hooks."
   fi
   cat <<EOF
-7. Qualify the status pull request with --kind status. Pass the status worktree HEAD as --sha, the status worktree as --workdir, and story-status/${story_id} as --branch. Merge it with merge.py using that same status SHA and --skip-checks. Do not wait for status-PR CI. If merge is blocked by review, required checks, or conflicts, stop and report.
-8. Clean up the status worktree with cleanup-worktree.sh. Pass --repo ${workdir}, the status worktree as --workdir, story-status/${story_id} as --branch, and the status SHA as --merged-sha. Run sync-base.sh --repo ${workdir}.
+7. Qualify the status pull request with --kind status. Pass the status worktree HEAD as --sha, the status worktree as --workdir, story-status/${story_id} as --branch, --human-confirmed ${human_confirmed}, and --auto-closeout ${auto_flag}. Merge it with merge.py using that same status SHA and --skip-checks. Do not wait for status-PR CI. If merge is blocked by review, required checks, or conflicts, stop and report.
+8. Clean up the status worktree, local branch, and remote branch with cleanup-worktree.sh. Pass --repo ${workdir}, the status worktree as --workdir, story-status/${story_id} as --branch, and the status SHA as --merged-sha. Run sync-base.sh --repo ${workdir}.
 9. Do not merge a lesson pull request. Do not mark a round-limit story Done.
 
 $(storyloop_secret_rule)

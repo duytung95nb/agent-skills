@@ -10,7 +10,7 @@ Refuse when:
 | --- | --- |
 | `--qe-passed` is not `true` | round-limit pull requests are never merged |
 | `--kind implementation` and `--ci-passed` is not `true` | CI is not green |
-| `--human-confirmed` is not `true` | merge waits for a person |
+| `--human-confirmed` is not `true` and `--auto-closeout` is not `true` | merge waits for a person unless the user asked to close out automatically |
 | worktree is dirty (except `.story-loop/`) | local work would be mixed into merge |
 | worktree HEAD is not `--sha` | QE did not see this commit |
 | GitHub head is not `--sha` | the pull request moved |
@@ -18,7 +18,7 @@ Refuse when:
 | implementation head is not `story/<id>` (or `--branch`) | wrong pull request |
 | status head is not `story-status/<id>` | wrong pull request |
 
-`--kind status` uses the status branch name. Human confirmation of closeout covers the status merge. `--sha` for that qualify is the status worktree HEAD after the document commit, not the implementation commit.
+`--kind status` uses the status branch name. Human confirmation of closeout, or an automatic-closeout request, covers the status merge. `--sha` for that qualify is the status worktree HEAD after the document commit, not the implementation commit. `--auto-closeout` defaults to `false`.
 
 ## Merge
 
@@ -39,7 +39,7 @@ The implementation pull request waits for checks. The status pull request is com
 
 ## Cleanup
 
-`scripts/cleanup-worktree.sh` runs `git worktree remove` without `--force`. If the worktree has changes, it is kept. If the local branch tip is not `--merged-sha`, the branch is kept. Squash and rebase merges still delete the local branch with `git branch -D` when the tip matches, because git otherwise treats the branch as unmerged. The remote branch is left to GitHub settings. An `--in-place` checkout (`workdir` equals `repo`) is never removed.
+`scripts/cleanup-worktree.sh` runs `git worktree remove` without `--force`, then `git worktree prune`. If the worktree has changes, it is kept. If the local or remote branch tip is not `--merged-sha`, that branch is kept. Squash and rebase merges still delete the local branch with `git branch -D` when the tip matches, because git otherwise treats the branch as unmerged. When the remote tip matches, cleanup deletes `origin/<branch>` with `git push origin --delete` and drops `refs/remotes/origin/<branch>`. A remote branch that GitHub already deleted counts as cleaned up. Cleanup never deletes the default branch or a `crew/lessons-*` branch. An `--in-place` checkout (`workdir` equals `repo`) is never removed, and its local branch is kept; the remote branch is still deleted when the tip matches.
 
 ## Status worktree
 
@@ -58,3 +58,5 @@ That path is distinct from `<repo>.worktrees/<id>/` (`story/<id>`) and `<repo>.w
 ## Closeout report
 
 The CLOSEOUT agent ends with one fenced `json` block. `done` requires `implementationMerged` and `statusPrMerged` true. `failed` requires `error`.
+
+QE evidence for status updates is the latest `report.json` under `<repo>/.story-loop/runs/<id>/agents/qe/`. Older runs may still keep `qe-round-N.json` at the run root. The CLOSEOUT reply and report live under `agents/closeout/<nn>-run/`.

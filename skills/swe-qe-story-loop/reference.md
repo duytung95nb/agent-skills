@@ -230,7 +230,7 @@ CLOSEOUT ends its reply with one fenced `json` block. The driver validates it an
 
 ## Human confirm and closeout
 
-After QE PASS and CI PASS, and when `--no-merge` was not given, the driver stops with `awaitingHumanConfirm`. It does not merge. After a human confirms, `--resume --confirm-merge` starts CLOSEOUT. CLOSEOUT follows the `story-closeout` skill: qualify, merge the implementation PR, clean up the story worktree, update story documents on `story-status/<id>`, open and merge that status PR, then clean up the status worktree. Qualify, merge polling, and cleanup rules live in that skill's `reference.md`. `--no-pr` skips publishing, CI, and closeout.
+After QE PASS and CI PASS, and when `--no-merge` was not given, the driver stops with `awaitingHumanConfirm` unless `--auto-closeout` was given. It does not merge. After a human confirms, `--resume --confirm-merge` starts CLOSEOUT. When the user asked to close out automatically, `--auto-closeout` starts CLOSEOUT as soon as QE and CI pass. CLOSEOUT follows the `story-closeout` skill: qualify, merge the implementation PR, clean up the story worktree and its local and remote branches, update story documents on `story-status/<id>`, open and merge that status PR, then clean up the status worktree and its branches. Qualify, merge polling, and cleanup rules live in that skill's `reference.md`. `--no-pr` skips publishing, CI, and closeout. `--auto-closeout` cannot be combined with `--no-merge` or `--no-pr`.
 
 Round-limit PRs are never merged. Lesson PRs are never merged.
 
@@ -273,7 +273,7 @@ Each Task spin gets the next numbered folder under `agents/<role>/`. The driver 
 
 The parent chat writes the Task reply to JSON `replyFile` and a hang report to JSON `hangReportFile`. Watch and stop scripts take JSON `spinDir` as `--run-dir`.
 
-`state.phase` is one of `implementing`, `verifying`, `fixing`, `raising-pr`, `checking-ci`, `fixing-ci`, `awaiting-merge-confirm`, `closing-out`, `learning`, `raising-lesson-pr`, `done`. `--resume` re-enters at the phase on disk. After closeout, `--resume` re-enters learn without merging again. The software-engineer Task agent is resumed with the id in `sweAgentId`. Each QE round, the PR agent, each CI round, the CLOSEOUT agent, and each LEARN spin are new Task agents in this chat.
+`state.phase` is one of `implementing`, `verifying`, `fixing`, `raising-pr`, `checking-ci`, `fixing-ci`, `awaiting-merge-confirm`, `closing-out`, `learning`, `raising-lesson-pr`, `done`. `state.autoCloseout` is true when the user asked to close out automatically. `--resume` re-enters at the phase on disk. After closeout, `--resume` re-enters learn without merging again. The software-engineer Task agent is resumed with the id in `sweAgentId`. Each QE round, the PR agent, each CI round, the CLOSEOUT agent, and each LEARN spin are new Task agents in this chat.
 
 The driver stdout is one JSON object:
 
@@ -313,7 +313,7 @@ The parent chat starts that agent with the Task tool, then re-runs the driver wi
 - **Asset repos extend cards.** Skill cards stay the default. `.story-loop.crew/` in the asset repo adds rules; it does not replace the skill cards.
 - **SWE owns passing unit tests.** After implement, continue, and fix, SWE runs the project's unit tests and does not finish until they pass. QE still re-runs the tests independently.
 - **PR after PASS or after the round limit.** Done status is not set on the implementation branch. At `--max-rounds` with remaining defects, commit the work, and open a PR that lists every remaining defect. `--no-pr` skips publishing. `--model` does not change the PR agent; that stays the roster PR model unless `--pr-model` or `$STORY_LOOP_PR_MODEL` is set.
-- **CI after the PR.** A dedicated agent waits until every check finishes. Failures go back to SWE, the same way QE defects do. Closeout waits for QE PASS, CI PASS, and a human confirmation. `--model` does not change the CI agent; that stays the roster CI model unless `--ci-model` is set.
+- **CI after the PR.** A dedicated agent waits until every check finishes. Failures go back to SWE, the same way QE defects do. Closeout waits for QE PASS and CI PASS, then a human confirmation unless `--auto-closeout` was given. `--model` does not change the CI agent; that stays the roster CI model unless `--ci-model` is set.
 - **Report in the reply, not a file.** QE needs no write permission, which keeps its read-only rule enforceable. The driver writes the files.
 - **Tamper check on tracked files only.** Test runs often create untracked output, so untracked changes only warn.
 - **Worktree beside the repo.** Test runners in the main checkout never scan it, and the editor checkout stays clean. Task agents are told to use that workdir for every command.

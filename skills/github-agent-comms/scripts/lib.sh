@@ -29,6 +29,30 @@ comms_repo_root() {
   git rev-parse --show-toplevel
 }
 
+# GitHub owner/name from the origin remote. gh repo view on a fork prefers the parent.
+comms_origin_name_with_owner() {
+  local url
+  url="$(git remote get-url origin 2>/dev/null)" || comms_die "origin remote is missing"
+  python3 - "$url" <<'PY'
+import re, sys
+url = sys.argv[1].strip()
+if url.endswith(".git"):
+    url = url[:-4]
+patterns = [
+    r"^git@[^:]+:([^/]+)/([^/]+)$",
+    r"^ssh://(?:git@)?[^/]+/([^/]+)/([^/]+)$",
+    r"^https?://[^/]+/([^/]+)/([^/]+)$",
+]
+for pat in patterns:
+    match = re.match(pat, url)
+    if match:
+        print("%s/%s" % (match.group(1), match.group(2)))
+        sys.exit(0)
+sys.stderr.write("error: cannot parse origin remote as owner/name\n")
+sys.exit(1)
+PY
+}
+
 comms_state_dir() {
   printf '%s\n' "$(comms_repo_root)/.agent-comms"
 }

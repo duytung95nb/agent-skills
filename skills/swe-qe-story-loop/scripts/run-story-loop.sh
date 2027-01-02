@@ -43,6 +43,7 @@ Options:
   --learn-model <id>    Lesson agent model (default: crew/roster.yaml)
   --closeout-model <id> Closeout agent model (default: crew/roster.yaml)
   --confirm-merge       Human confirmed the implementation pull request merge
+  --auto-closeout       After QE PASS and CI PASS, start closeout without waiting
   --learn               Run the lesson agent even when the default would skip it
   --no-learn            Skip the lesson agent and the lesson pull request
   --qe-only             Skip implementation; verify the current work, fix on failure
@@ -76,7 +77,8 @@ Exit codes: 0 next spin, QE passed, or round-limit PR opened (see qePassed),
 4 preflight refused, 5 PR opened but not merged. After a PR is opened the loop
 starts a CI agent that waits until every check finishes. CI failures go back to
 SWE. After a QE PASS and green CI the loop stops and asks a human to confirm
-the merge. After --resume --confirm-merge it starts a CLOSEOUT agent that
+the merge, unless --auto-closeout was given. After --resume --confirm-merge,
+or immediately with --auto-closeout, it starts a CLOSEOUT agent that
 follows story-closeout: merge the implementation PR, clean up the story
 worktree, update story status on a separate PR, merge that PR, and clean up
 the status worktree. When QE still fails at --max-rounds, the loop opens a PR
@@ -96,6 +98,7 @@ LEARN_MODEL=""
 CLOSEOUT_MODEL=""
 LEARN_FLAG=0
 CONFIRM_MERGE=0
+AUTO_CLOSEOUT=0
 NO_LEARN=0
 QE_ONLY=0
 RESUME=0
@@ -133,6 +136,7 @@ while [ "$#" -gt 0 ]; do
     --learn-model) LEARN_MODEL="${2:-}"; shift 2 ;;
     --closeout-model) CLOSEOUT_MODEL="${2:-}"; shift 2 ;;
     --confirm-merge) CONFIRM_MERGE=1; shift ;;
+    --auto-closeout) AUTO_CLOSEOUT=1; shift ;;
     --learn) LEARN_FLAG=1; shift ;;
     --no-learn) NO_LEARN=1; shift ;;
     --qe-only) QE_ONLY=1; shift ;;
@@ -189,6 +193,12 @@ if [ -n "$AGENT_REPLY" ] && [ -n "$AGENT_HUNG" ]; then
 fi
 if [ "$LEARN_FLAG" = 1 ] && [ "$NO_LEARN" = 1 ]; then
   storyloop_die "pass either --learn or --no-learn, not both"
+fi
+if [ "$AUTO_CLOSEOUT" = 1 ] && [ "$MERGE" = 0 ]; then
+  storyloop_die "pass either --auto-closeout or --no-merge, not both"
+fi
+if [ "$AUTO_CLOSEOUT" = 1 ] && [ "$RAISE_PR" = 0 ]; then
+  storyloop_die "--auto-closeout needs a pull request; do not combine it with --no-pr"
 fi
 
 case "$MERGE_METHOD" in
@@ -357,8 +367,8 @@ if [ "$DRY_RUN" = 1 ]; then
   echo "=== CI prompt (after the pull request) ==="
   storyloop_ci_prompt "<workdir>" "$STORY_ID" "$STORY_FILE" "https://github.com/owner/repo/pull/N" "story/$STORY_ID" "$MERGE_TIMEOUT" "$CONFIG_JSON" 1 "$PR_SKILL"
   echo
-  echo "=== CLOSEOUT prompt (after human confirms merge) ==="
-  storyloop_closeout_prompt "<repo>" "$STORY_ID" "$STORY_FILE" "$CONFIG_JSON" "https://github.com/owner/repo/pull/N" "<verified-sha>" "<workdir>" "story/$STORY_ID" "${CLOSEOUT_SKILL:-<story-closeout>}" "$PR_SKILL" "$MERGE_METHOD" "$MERGE_TIMEOUT" "$ALLOW_NO_CHECKS" "<repo>/.story-loop/runs/$STORY_ID" "<repo>/.story-loop/runs/$STORY_ID/agents/qe/01-round-1/report.json"
+  echo "=== CLOSEOUT prompt (after QE PASS and CI PASS) ==="
+  storyloop_closeout_prompt "<repo>" "$STORY_ID" "$STORY_FILE" "$CONFIG_JSON" "https://github.com/owner/repo/pull/N" "<verified-sha>" "<workdir>" "story/$STORY_ID" "${CLOSEOUT_SKILL:-<story-closeout>}" "$PR_SKILL" "$MERGE_METHOD" "$MERGE_TIMEOUT" "$ALLOW_NO_CHECKS" "<repo>/.story-loop/runs/$STORY_ID" "<repo>/.story-loop/runs/$STORY_ID/agents/qe/01-round-1/report.json" "$AUTO_CLOSEOUT"
   echo
   echo "=== LEARN prompt (after the feature loop) ==="
   storyloop_learn_prompt "<learn-workdir>" "$STORY_ID" "<repo>/.story-loop/runs/$STORY_ID" "$CONFIG_JSON"
@@ -1222,6 +1232,20 @@ latest_qe_report() {
   printf '%s' ""
 }
 
+closeout_is_authorized() {
+  [ "$(storyloop_json_get "$STATE_PATH" mergeConfirmed)" = "true" ] && return 0
+  [ "$(storyloop_json_get "$STATE_PATH" autoCloseout)" = "true" ] && return 0
+  return 1
+}
+
+closeout_retry_cmd() {
+  if [ "$(storyloop_json_get "$STATE_PATH" autoCloseout)" = "true" ]; then
+    printf '%s' '--resume'
+  else
+    printf '%s' '--resume --confirm-merge'
+  fi
+}
+
 ask_human_to_confirm_merge() {
   storyloop_log "[runner] $STORY_ID passed QE and CI. Ask the human to confirm merge of $PR_URL."
   storyloop_log "  After they confirm, re-run with --resume --confirm-merge. Do not invent a yes."
@@ -1243,9 +1267,13 @@ PY
 
 write_and_spin_closeout() {
   local reformat="${1:-}"
+  local auto_closeout=0
   reset_hang_state
   if [ -z "$CLOSEOUT_SKILL" ]; then
-    emit_stop "$EXIT_STARTUP" "story-closeout skill is not installed next to this skill. Install it, then --resume --confirm-merge."
+    emit_stop "$EXIT_STARTUP" "story-closeout skill is not installed next to this skill. Install it, then $(closeout_retry_cmd)."
+  fi
+  if [ "$(storyloop_json_get "$STATE_PATH" autoCloseout)" = "true" ]; then
+    auto_closeout=1
   fi
   if [ -n "$reformat" ]; then
     begin_spin "CLOSEOUT:reformat"
@@ -1257,7 +1285,7 @@ write_and_spin_closeout() {
   local verified qe_report
   verified="$(storyloop_json_get "$STATE_PATH" verifiedSha)"
   qe_report="$(latest_qe_report)"
-  storyloop_closeout_prompt "$ASSET_ROOT" "$STORY_ID" "$STORY_FILE" "$CONFIG_JSON" "$PR_URL" "$verified" "$WORKDIR" "$BRANCH" "$CLOSEOUT_SKILL" "$PR_SKILL" "$MERGE_METHOD" "$MERGE_TIMEOUT" "$ALLOW_NO_CHECKS" "$RUN_DIR" "$qe_report" | write_spin_prompt
+  storyloop_closeout_prompt "$ASSET_ROOT" "$STORY_ID" "$STORY_FILE" "$CONFIG_JSON" "$PR_URL" "$verified" "$WORKDIR" "$BRANCH" "$CLOSEOUT_SKILL" "$PR_SKILL" "$MERGE_METHOD" "$MERGE_TIMEOUT" "$ALLOW_NO_CHECKS" "$RUN_DIR" "$qe_report" "$auto_closeout" | write_spin_prompt
   save_patch '{"awaiting":"CLOSEOUT:run"}'
   emit_spin "CLOSEOUT:run" "CLOSEOUT" "$CLOSEOUT_MODEL" "$(spin_resume_for closeout)"
 }
@@ -1268,9 +1296,9 @@ init_state() {
   sha="${BASE_OVERRIDE:-$(storyloop_head_sha "$workdir")}"
   local phase="implementing"
   [ "$QE_ONLY" = 1 ] && phase="verifying"
-  python3 - "$STATE_PATH" "$STORY_ID" "$sha" "$workdir" "$branch" "$phase" "$MAX_ROUNDS" "$SWE_MODEL" "$QE_MODEL" "$PR_MODEL" "$CI_MODEL" "$LEARN_MODEL" "$CLOSEOUT_MODEL" "$COMMIT" "$RAISE_PR" "$IN_PLACE" "$MERGE" "$LEARN_FLAG" "$NO_LEARN" <<'PY'
+  python3 - "$STATE_PATH" "$STORY_ID" "$sha" "$workdir" "$branch" "$phase" "$MAX_ROUNDS" "$SWE_MODEL" "$QE_MODEL" "$PR_MODEL" "$CI_MODEL" "$LEARN_MODEL" "$CLOSEOUT_MODEL" "$COMMIT" "$RAISE_PR" "$IN_PLACE" "$MERGE" "$LEARN_FLAG" "$NO_LEARN" "$AUTO_CLOSEOUT" <<'PY'
 import json, sys
-path, story, sha, workdir, branch, phase, rounds, swe, qe, pr, ci, learn, closeout, commit, raise_pr, in_place, merge, learn_flag, no_learn = sys.argv[1:20]
+path, story, sha, workdir, branch, phase, rounds, swe, qe, pr, ci, learn, closeout, commit, raise_pr, in_place, merge, learn_flag, no_learn, auto_closeout = sys.argv[1:21]
 state = {
     "storyId": story,
     "baseSha": sha,
@@ -1293,6 +1321,7 @@ state = {
     "raisePr": raise_pr == "1",
     "inPlace": in_place == "1",
     "merge": merge == "1",
+    "autoCloseout": auto_closeout == "1",
     "learnRequested": learn_flag == "1",
     "noLearn": no_learn == "1",
 }
@@ -1364,6 +1393,14 @@ if [ "$CONFIRM_MERGE" = 1 ]; then
     *) emit_stop "$EXIT_STARTUP" "--confirm-merge is only valid after QE PASS and CI PASS, while waiting for a human" ;;
   esac
   save_patch '{"mergeConfirmed":true,"phase":"closing-out","awaiting":""}'
+fi
+if [ "$AUTO_CLOSEOUT" = 1 ]; then
+  save_patch '{"autoCloseout":true}'
+  case "$PHASE" in
+    awaiting-merge-confirm|merging|closing-out)
+      save_patch '{"phase":"closing-out","awaiting":""}'
+      ;;
+  esac
 fi
 if [ "$NO_LEARN" = 1 ]; then
   save_patch '{"noLearn":true}'
@@ -1590,7 +1627,11 @@ PY
         local next="done"
         if [ "$(storyloop_json_get "$STATE_PATH" merge)" = "true" ] &&
            [ "$(storyloop_json_get "$STATE_PATH" qePassed)" = "true" ]; then
-          next="awaiting-merge-confirm"
+          if [ "$(storyloop_json_get "$STATE_PATH" autoCloseout)" = "true" ]; then
+            next="closing-out"
+          else
+            next="awaiting-merge-confirm"
+          fi
         elif should_learn; then
           next="learning"
         fi
@@ -1721,7 +1762,7 @@ PY
       if [ "$close_status" = "failed" ]; then
         local err
         err="$(storyloop_json_get "$report" error)"
-        emit_stop "$EXIT_MERGE" "closeout failed: ${err:-see $report}. Pull request: $PR_URL. Fix it, then --resume --confirm-merge."
+        emit_stop "$EXIT_MERGE" "closeout failed: ${err:-see $report}. Pull request: $PR_URL. Fix it, then $(closeout_retry_cmd)."
       fi
       save_patch '{"merged":true,"closeoutDone":true,"awaiting":""}'
       finish_feature_loop
@@ -1821,7 +1862,7 @@ advance() {
         advance
         return
       fi
-      if [ "$(storyloop_json_get "$STATE_PATH" mergeConfirmed)" != "true" ]; then
+      if ! closeout_is_authorized; then
         save_patch '{"phase":"awaiting-merge-confirm","awaiting":""}'
         ask_human_to_confirm_merge
       fi
@@ -1829,7 +1870,7 @@ advance() {
       write_and_spin_closeout
       ;;
     closing-out)
-      if [ "$(storyloop_json_get "$STATE_PATH" mergeConfirmed)" != "true" ]; then
+      if ! closeout_is_authorized; then
         save_patch '{"phase":"awaiting-merge-confirm","awaiting":""}'
         ask_human_to_confirm_merge
       fi

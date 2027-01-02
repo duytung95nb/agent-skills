@@ -1,6 +1,6 @@
 ---
 name: swe-qe-story-loop
-description: Implement a user story with a software-engineer agent, verify it with a fresh quality-engineer agent, send defects back until QE passes, then open a GitHub pull request with a dedicated agent, check CI with a dedicated agent, and fix CI failures. After QE PASS and CI PASS, wait for a human to confirm the merge, then start a closeout agent that follows story-closeout. If QE still fails at the round limit, open the PR anyway, list remaining defects, still check CI, and do not merge. After a finished feature run, a lesson agent may propose reusable crew lessons and open a separate pull request into the default branch. Use when the user says "implement US-07 with QE", "run the SWE/QE loop", "have a QE agent verify the story", "verify this story's implementation", or wants an engineer agent's work checked, fixed, and raised as a PR automatically.
+description: Implement a user story with a software-engineer agent, verify it with a fresh quality-engineer agent, send defects back until QE passes, then open a GitHub pull request with a dedicated agent, check CI with a dedicated agent, and fix CI failures. After QE PASS and CI PASS, wait for a human to confirm the merge, or start closeout immediately when the user asked to close out automatically, then start a closeout agent that follows story-closeout. If QE still fails at the round limit, open the PR anyway, list remaining defects, still check CI, and do not merge. After a finished feature run, a lesson agent may propose reusable crew lessons and open a separate pull request into the default branch. Use when the user says "implement US-07 with QE", "run the SWE/QE loop", "have a QE agent verify the story", "verify this story's implementation", wants an engineer agent's work checked, fixed, and raised as a PR automatically, or asks to close out automatically after QE and CI pass.
 ---
 
 # SWE / QE Story Loop
@@ -12,7 +12,7 @@ You (this chat) are the orchestrator. Bash scripts do keys, preflight, isolation
 - Defects go back to the same SWE agent. The loop ends on PASS, a gate, or the round limit.
 - **PR** is a new Task agent after QE PASS, and also after the round limit if QE still failed. It follows `raise-github-pull-request`. Default model: `gemini-3-flash`. At the round limit, the PR body lists every remaining defect. Do not mark the story Done in that case.
 - **CI** is a new Task agent after the pull request. It is read-only, waits until every check finishes, and returns a JSON report. CI failures go back to the same SWE agent. After a QE PASS, QE runs again on the CI fix before closeout.
-- **CLOSEOUT** is a new Task agent after QE PASS, CI PASS, and a human confirmation. It follows `story-closeout`: merge the implementation PR, clean up the story worktree, update story status on a separate PR, merge that PR, and clean up the status worktree. Default model: `cursor-grok-4.6-high`.
+- **CLOSEOUT** is a new Task agent after QE PASS and CI PASS, once a human confirmed the merge or the user asked to close out automatically. It follows `story-closeout`: merge the implementation PR, clean up the story worktree and its local and remote branches, update story status on a separate PR, merge that PR, and clean up the status worktree and its branches. Default model: `cursor-grok-4.6-high`.
 - **LEARN** is a new Task agent after the feature loop. It proposes reusable lessons from the run, then a second LEARN agent opens a lesson pull request into the default branch. Do not merge that pull request.
 
 The story file is the oracle. QE checks its "Done when" list, standing constraints in the configured context files, and the definition of done. Deterministic checks (secrets, forbidden patterns, empty diff) run before each QE round at no token cost.
@@ -32,7 +32,7 @@ The crew roster is the source of truth for each role. The driver reads [crew/ros
 9. **Pull request.** You start a new Task agent (`gemini-3-flash` unless `--pr-model`). It follows `raise-github-pull-request`. Its scripts load the GitHub token per command and do not print it. Skip with `--no-pr`.
 10. **CI check.** You start a new Task agent (`cursor-grok-4.6-high` unless `--ci-model`). It waits until every pull request check finishes, or until `--merge-timeout`. PASS requires at least one check and every check pass or skipped. The driver fingerprints tracked files and fails the round if CI edited any.
 11. **CI fix.** On FAIL, the driver turns each failed check into a blocker defect and resumes the same SWE agent. SWE does not commit or push. The driver commits, the PR agent pushes, and CI is checked again. After a QE PASS, QE verifies the new commit before closeout. CI fix rounds are capped by `--max-rounds`.
-12. **Human confirm, then closeout.** After QE PASS and CI PASS, the driver stops and asks the human to confirm merge. Do not invent a yes. After they confirm, re-run with `--resume --confirm-merge`. Then start a CLOSEOUT Task agent (`cursor-grok-4.6-high` unless `--closeout-model`). It follows `story-closeout`. Skip closeout with `--no-merge`. `--no-pr` also skips publishing, CI, and closeout.
+12. **Human confirm, then closeout.** After QE PASS and CI PASS, the driver stops and asks the human to confirm merge. Do not invent a yes. After they confirm, re-run with `--resume --confirm-merge`. If the user asked to close out automatically, pass `--auto-closeout` and start CLOSEOUT as soon as QE and CI pass. Then start a CLOSEOUT Task agent (`cursor-grok-4.6-high` unless `--closeout-model`). It follows `story-closeout`. Skip closeout with `--no-merge`. `--no-pr` also skips publishing, CI, and closeout.
 13. **Round limit.** If QE still fails at `--max-rounds`, do not mark Done, commit the work, and start the PR agent with remaining defects in the prompt. That agent must list every defect in the PR body. CI is still checked and fixed. This PR is never merged.
 14. **Lessons.** After a successful closeout, or after a round-limit publish, the driver creates a worktree on `crew/lessons-<id>` from the default branch and starts LEARN. LEARN returns a lesson JSON report. `NONE` skips the lesson pull request. `PROPOSE` appends accepted bullets to `.story-loop.crew/<role>.md` and opens a pull request into the default branch. Skip with `--no-learn`. `--no-pr` also skips learn unless `--learn` is set and `GH_TOKEN` is present. The lesson pull request is never merged.
 
@@ -64,6 +64,7 @@ Python 3 is required (JSON only). There is no Node or npm step. Opening a PR nee
 - `--no-pr` - skip publishing, CI, and closeout
 - `--no-merge` - stop after CI is green; do not wait for closeout
 - `--confirm-merge` - with `--resume`, record that a human confirmed the implementation pull request merge
+- `--auto-closeout` - after QE PASS and CI PASS, start closeout immediately. Use this when the user asked to close out automatically. Do not combine with `--no-merge` or `--no-pr`
 - `--merge-method squash|merge|rebase` - default `squash`
 - `--merge-timeout <seconds>` - longest wait for CI and mergeability (default 1800)
 - `--watch-interval <seconds>` - how often to inspect a running Task agent (default 60)
@@ -133,17 +134,18 @@ Do not run `cursor-agent`, `spin-agent.sh`, or any Node/tsx runner.
 
 The CI Task agent waits for pull request checks, so that Task can run for up to `--merge-timeout`. The CLOSEOUT Task agent may wait on merge.py for the same timeout. Run a long driver call in the background and wait for it to finish; do not start a second one. Pass the same merge options on every driver call.
 
-CI FAIL goes back to SWE. The loop exits 5 without merging when CI is still failing after `--max-rounds` CI fixes. After QE PASS and CI PASS, the driver also exits 5 with `awaitingHumanConfirm` true. Ask the human to confirm merge of the pull request URL. Do not invent a yes. After they confirm, re-run with `--resume --confirm-merge` and start the CLOSEOUT agent the driver asks for.
+CI FAIL goes back to SWE. The loop exits 5 without merging when CI is still failing after `--max-rounds` CI fixes. After QE PASS and CI PASS, the driver also exits 5 with `awaitingHumanConfirm` true unless `--auto-closeout` was given. Ask the human to confirm merge of the pull request URL. Do not invent a yes. After they confirm, re-run with `--resume --confirm-merge` and start the CLOSEOUT agent the driver asks for. When the user asked to close out automatically, start the CLOSEOUT agent as soon as the driver asks, without waiting for another yes.
 
-Do not merge by hand, force, or bypass protection. After a closeout failure is fixed, `--resume --confirm-merge` retries closeout. If new commits landed on the story branch after QE passed, `--resume` runs another QE round before asking again.
+Do not merge by hand, force, or bypass protection. After a closeout failure is fixed, `--resume` retries closeout on an automatic run, and `--resume --confirm-merge` retries after a human confirmation. If new commits landed on the story branch after QE passed, `--resume` runs another QE round before asking again.
 
-Closeout cleanup never discards local work: a worktree with changes, or a branch with unmerged commits, is kept and reported. The remote branch is left to the repository's GitHub settings. After the status pull request merges, closeout fetches the default branch and fast-forwards the main checkout only when it is clean and already on that branch.
+Closeout cleanup never discards local work: a worktree with changes, or a branch with unmerged commits, is kept and reported. After each merge, cleanup removes the worktree and deletes the matching local and remote branches when the tip is the merged commit. After the status pull request merges, closeout fetches the default branch and fast-forwards the main checkout only when it is clean and already on that branch.
 
 **Examples:**
 
 ```bash
 bash scripts/run-story-loop.sh US-07 --dry-run
 bash scripts/run-story-loop.sh US-07
+bash scripts/run-story-loop.sh US-07 --auto-closeout
 bash scripts/run-story-loop.sh US-07 --qe-only --in-place --no-pr
 bash scripts/run-story-loop.sh US-07 --resume --max-rounds 5
 bash scripts/run-story-loop.sh US-07 --resume --confirm-merge
@@ -186,7 +188,7 @@ Progress streams to stderr. Stdout is one JSON object. Exit codes:
 | 2 | Run failed mid-flight, QE or CI edited files, or PR failed |
 | 3 | QE blocked on a gate (open decision) |
 | 4 | Preflight refused the story |
-| 5 | The PR is open, but CI is still failing, a human has not confirmed merge, or closeout did not finish |
+| 5 | The PR is open, but CI is still failing, a human has not confirmed merge, or closeout did not finish. `--auto-closeout` skips the human wait |
 
 ```text
 [Keys] GH_TOKEN ok (environment)
@@ -213,23 +215,23 @@ When the driver ends, report:
 1. The exit code and `qePassed`. If `qePassed` is false, say QE did not pass and list remaining defects from the JSON or the latest QE `report.json` under `.story-loop/runs/<id>/agents/qe/`. Never describe those as passed.
 2. Round count and, per round, the QE verdict and blocking defects.
 3. Any `unverifiable` criteria with the reason.
-4. Whether CI passed, and any remaining CI failures from the latest CI `report.json` under `.story-loop/runs/<id>/agents/ci/`. Whether a human still needs to confirm merge (`awaitingHumanConfirm`). Whether closeout finished (`merged`, and the CLOSEOUT `report.json` under `.story-loop/runs/<id>/agents/closeout/`). The pull request URL (from `[PR]` or the PR `report.json` under `.story-loop/runs/<id>/agents/pr/`). If `--no-pr`, say where the work is: branch `story/<id>` and the worktree path, with `git diff <base>..story/<id>` to review.
+4. Whether CI passed, and any remaining CI failures from the latest CI `report.json` under `.story-loop/runs/<id>/agents/ci/`. Whether a human still needs to confirm merge (`awaitingHumanConfirm`). Whether closeout finished (`merged`, and the CLOSEOUT `report.json` under `.story-loop/runs/<id>/agents/closeout/`). The pull request URL (from `[PR]` or the PR `report.json` under `.story-loop/runs/<id>/agents/pr/`). If `--no-pr`, say where the work is: branch `story/<id>` and the worktree path, with `git diff <base>..story/<id>` to review. If the user asked to close out automatically, do not wait for a merge confirmation after QE and CI pass.
 5. The LEARN verdict, and the lesson pull request URL if one was opened. Say that a person reviews that pull request. Never merge it.
 6. For exit 3, the gate id and what the user must decide. For exit 2, whether QE or CI tampered, the PR failed, LEARN edited files outside `.story-loop.crew/`, or a Task agent stayed hung after the hang retries, and the options: raise `--max-rounds` and `--resume`, fix by hand then `--qe-only`, `--resume` to retry the PR, CI check, or lesson step, or stop. If a hang stopped the run, name the last command and the hang report under that spin folder in `.story-loop/runs/<id>/agents/`.
 
-Link each subagent as `[SWE](id)`, `[QE](id)`, `[PR](id)`, `[CI](id)`, `[CLOSEOUT](id)`, `[LEARN](id)` using the Task agent ids. Do not merge or delete the worktree yourself; the CLOSEOUT agent does that after a human confirms. The PR agent pushes the story branch; do not push a second time yourself. Do not merge the lesson pull request. When the driver stops with `awaitingHumanConfirm`, ask the human. Do not pass `--confirm-merge` until they confirm.
+Link each subagent as `[SWE](id)`, `[QE](id)`, `[PR](id)`, `[CI](id)`, `[CLOSEOUT](id)`, `[LEARN](id)` using the Task agent ids. Do not merge or delete the worktree yourself; the CLOSEOUT agent does that after a human confirms, or immediately after QE PASS and CI PASS when the user asked to close out automatically. The PR agent pushes the story branch; do not push a second time yourself. Do not merge the lesson pull request. When the driver stops with `awaitingHumanConfirm`, ask the human. Do not pass `--confirm-merge` until they confirm. When the user asked to close out automatically, pass `--auto-closeout` from the start of the run.
 
 ## Rules for the agent running this skill
 
 - Do not edit files in the worktree while the loop runs. The driver and the SWE own it. You may inspect processes, transcripts, and command output, and you may stop a hung workdir process.
 - While a watched Task is running, check it every `watchInterval` seconds. If it is hung or looping, stop it, recover through the driver, and retry. Do not wait forever on a silent command.
 - Do not mark the story Done yourself. Status updates happen in closeout after the implementation pull request is merged. A round-limit PR must not set status Done.
-- Do not invent a human merge confirmation. Ask, then pass `--resume --confirm-merge` only after the human confirms.
+- Do not invent a human merge confirmation. Ask, then pass `--resume --confirm-merge` only after the human confirms. If the user asked to close out automatically, pass `--auto-closeout` and do not wait for another yes after QE and CI pass.
 - Do not run closeout yourself. Start the CLOSEOUT Task agent when the driver asks.
 - Do not paraphrase a QE failure away. Show the defects as reported.
 - If preflight refuses the story, report the reasons. Do not use `--in-place` or edit the story to get around a gate.
 - Do not open the pull request yourself. Start the PR Task agent when the driver asks. Use `--no-pr` only when the user asked not to publish.
-- Do not check or fix CI yourself. Start the CI Task agent when the driver asks. CI failures go back to SWE through the driver. Start the CLOSEOUT Task agent when the driver asks after a human confirms merge.
+- Do not check or fix CI yourself. Start the CI Task agent when the driver asks. CI failures go back to SWE through the driver. Start the CLOSEOUT Task agent when the driver asks after a human confirms merge, or immediately after QE PASS and CI PASS when `--auto-closeout` is set.
 - Do not extract lessons or open the lesson pull request yourself. Start the LEARN Task agent when the driver asks. Do not merge the lesson pull request. Do not write lessons onto `story/<id>`.
 - Run `check-keys.sh` before the loop. If it reports `GH_TOKEN` present, do not ask the user about it. If it reports missing, name the variable and stop. Never print, repeat, or request a key value.
 
@@ -244,8 +246,8 @@ Link each subagent as `[SWE](id)`, `[QE](id)`, `[PR](id)`, `[CI](id)`, `[CLOSEOU
 - **`CI agent gave no valid report`**: the raw reply is saved as `reply.txt` in that CI spin folder under `.story-loop/runs/<id>/agents/ci/`.
 - **`LEARN agent gave no valid report`**: the raw reply is saved as `reply.txt` in that LEARN spin folder under `.story-loop/runs/<id>/agents/learn/`.
 - **`CLOSEOUT agent gave no valid report`**: the raw reply is saved as `reply.txt` in that CLOSEOUT spin folder under `.story-loop/runs/<id>/agents/closeout/`.
-- **`awaitingHumanConfirm`**: ask the human to confirm merge. After they confirm, `--resume --confirm-merge`.
-- **`story-closeout skill is not installed`**: install `story-closeout` next to this skill, then `--resume --confirm-merge`.
+- **`awaitingHumanConfirm`**: ask the human to confirm merge. After they confirm, `--resume --confirm-merge`. If the user asked to close out automatically, `--resume --auto-closeout`.
+- **`story-closeout skill is not installed`**: install `story-closeout` next to this skill, then `--resume --confirm-merge`, or `--resume` on an automatic-closeout run.
 - **`learn worktree changed paths outside .story-loop.crew/`**: LEARN or the lesson publish step edited product files. Inspect the lesson worktree, undo, and `--resume`.
 - **`another lesson pull request is already open`**: review or close that pull request, then `--resume`. Do not force-push.
 - **`CI round N changed tracked files`**: the CI agent broke its read-only rule. Inspect `git diff`, undo, and `--resume`.

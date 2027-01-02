@@ -4,6 +4,8 @@ Read this when you need the reply protocol, JSON fields, or thread selection rul
 
 ## Thread selection
 
+`ask-human.sh` uses the GitHub `owner/name` parsed from the `origin` remote. On a fork, that is the fork, not the parent repository.
+
 `ask-human.sh` picks a thread in this order:
 
 1. `--pr <n>` if given

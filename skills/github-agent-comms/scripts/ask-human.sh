@@ -116,10 +116,12 @@ AGENT_LOGIN="$(gh_err api user --jq .login)" || {
   comms_die "GitHub rejected GH_TOKEN or gh cannot read the current user"
 }
 
-REPO="$(gh_err repo view --json nameWithOwner --jq .nameWithOwner)" || {
+ORIGIN_REPO="$(comms_origin_name_with_owner)" || comms_die "cannot read the GitHub repository from origin"
+REPO="$(gh_err repo view "$ORIGIN_REPO" --json nameWithOwner --jq .nameWithOwner)" || {
   comms_redact < "$TMP/gh-err" >&2
   comms_die "gh cannot see this repository"
 }
+export GH_REPO="$REPO"
 
 if [ -z "$MENTION" ]; then
   MENTION="$AGENT_LOGIN"
@@ -132,30 +134,30 @@ HTML_URL=""
 if [ -n "$PR_NUMBER" ]; then
   KIND="pr"
   NUMBER="$PR_NUMBER"
-  HTML_URL="$(gh_err pr view "$NUMBER" --json url --jq .url)" || {
+  HTML_URL="$(gh_err pr view "$NUMBER" -R "$REPO" --json url --jq .url)" || {
     comms_redact < "$TMP/gh-err" >&2
     comms_die "cannot read pull request $NUMBER"
   }
 elif [ -n "$ISSUE_NUMBER" ]; then
   KIND="issue"
   NUMBER="$ISSUE_NUMBER"
-  HTML_URL="$(gh_err issue view "$NUMBER" --json url --jq .url)" || {
+  HTML_URL="$(gh_err issue view "$NUMBER" -R "$REPO" --json url --jq .url)" || {
     comms_redact < "$TMP/gh-err" >&2
     comms_die "cannot read issue $NUMBER"
   }
 else
-  if HTML_URL="$(gh_err pr view --json url,number,state --jq 'select(.state=="OPEN") | .url')" && [ -n "$HTML_URL" ]; then
+  if HTML_URL="$(gh_err pr view -R "$REPO" --json url,number,state --jq 'select(.state=="OPEN") | .url')" && [ -n "$HTML_URL" ]; then
     KIND="pr"
-    NUMBER="$(comms_gh "$SCRIPT_DIR" pr view --json number --jq .number)"
+    NUMBER="$(comms_gh "$SCRIPT_DIR" pr view -R "$REPO" --json number --jq .number)"
   else
-    ISSUES_ENABLED="$(gh_err repo view --json hasIssuesEnabled --jq .hasIssuesEnabled)" || {
+    ISSUES_ENABLED="$(gh_err repo view "$REPO" --json hasIssuesEnabled --jq .hasIssuesEnabled)" || {
       comms_redact < "$TMP/gh-err" >&2
       comms_die "cannot read whether issues are enabled"
     }
     if [ "$ISSUES_ENABLED" != "true" ]; then
       comms_die "this repository has issues disabled and the current branch has no open pull request. Pass --pr <n>, or open a pull request first."
     fi
-    EXISTING="$(gh_err issue list --state open --limit 50 --json number,title,url \
+    EXISTING="$(gh_err issue list -R "$REPO" --state open --limit 50 --json number,title,url \
       --jq '.[] | select(.title | startswith("[agent-inbox]")) | "\(.number)\t\(.url)"' | head -n 1 || true)"
     if [ -n "$EXISTING" ]; then
       KIND="issue"
@@ -168,7 +170,7 @@ else
         HTML_URL="https://github.com/$REPO/issues/0"
       else
         comms_log "[comms] no open PR; creating an agent inbox issue"
-        CREATE_JSON="$(gh_err issue create --title "[agent-inbox] Waiting on you" --body "$(cat <<'EOF'
+        CREATE_JSON="$(gh_err issue create -R "$REPO" --title "[agent-inbox] Waiting on you" --body "$(cat <<'EOF'
 This issue is the mobile inbox for Cursor agent questions.
 
 Reply on this thread with `continue`, `drop`, `wait`, or a free-text answer.

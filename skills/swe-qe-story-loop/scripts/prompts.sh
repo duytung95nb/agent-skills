@@ -334,13 +334,13 @@ storyloop_pr_prompt() {
   echo "- Do not commit .env, credentials, or key files."
   echo "- If a pull request is already open for this branch, push if needed and return that URL. Do not open a second one."
   echo "- Title and body must cover every commit since the base branch, not only the latest."
+  echo "- Title summarizes what the code changes do. Do not put QE status or defects in the title."
   echo "- Do not put secrets, tokens, or local absolute paths in the title or body."
   if [ "$qe_passed" = 1 ]; then
     echo "- Mention that QE passed story ${story_id}."
   else
     echo "- Do NOT mark the story Done and do NOT claim QE passed."
-    echo "- Title must make the incomplete QE result obvious (for example: \"${story_id}: remaining QE defects\")."
-    echo "- The pull request body MUST include a Remaining QE defects section that lists every item below: id, severity, file/line, observed, expected, and repro. Copy them faithfully. Do not omit, merge, or soften them."
+    echo "- The last item in the pull request description MUST be a Remaining QE defects section that lists every item below: id, severity, file/line, observed, expected, and repro. Copy them faithfully. Do not omit, merge, or soften them."
     echo
     echo "Remaining QE defects (JSON):"
     echo '```json'

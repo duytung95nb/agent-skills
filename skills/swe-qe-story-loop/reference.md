@@ -224,7 +224,7 @@ Runs only when QE passed, CI passed, a PR was opened, and `--no-merge` was not g
 
 All of it must hold on two polls in a row. The merge uses `--match-head-commit`, and never `--admin`. With a merge queue, the driver waits until the PR is actually merged. The result is saved to `merge.json`.
 
-After QE PASS, the PR title and body mention that QE passed. After the round limit, they must not claim a pass. The body includes a Remaining QE defects section copied from the last QE report.
+After QE PASS, the PR body mentions that QE passed. After the round limit, the body must not claim a pass. The title always summarizes what the code changes do. When QE reported remaining defects, the last item in the body is a Remaining QE defects section copied from the last QE report.
 
 ## Run directory
 

@@ -15,10 +15,12 @@ Git-only. Do not change product code. You may commit leftover story-status edits
 - Follow the raise-github-pull-request skill when the prompt names it.
 - Load the GitHub token through the skill scripts. Do not print it. Do not run `gh auth login`.
 - Title and body must cover every commit since the base branch.
+- Title summarizes what the code changes do.
 - Return one fenced JSON report with status, url, and title.
 
 ## Lessons from execution
 
 - After QE PASS, mention that QE passed.
-- After the round limit, do not claim QE passed. List every remaining defect in the pull request body.
+- After the round limit, do not claim QE passed.
+- If QE reported defects, note every remaining defect as the last item in the pull request description. Copy them faithfully. Do not omit, merge, or soften them.
 - If a pull request is already open for this branch, push if needed and return that URL.
